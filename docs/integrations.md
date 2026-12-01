@@ -10,6 +10,7 @@ oi can be driven by other programs in three ways, and from a browser with the we
 - **Extensions:** `_oi/tree`, `_oi/rewind`, `_oi/models`, `_oi/checkpoint/export` and `_oi/checkpoint/import`.
 - **Prompts** accept text, images and resources. Slash commands are advertised as `availableCommands`.
 - **Approvals** arrive as `session/request_permission`, with the diff for file changes.
+- **MCP servers** in `session/new` and `session/resume` (`mcpServers`, `stdio` and `http`) join the MCP pool for the rest of the process, beside the `mcp.json` servers, so every session on the connection can use them. Their `env` and `headers` values are redacted like any credential. A name is made of `[A-Za-z0-9-]` (other characters become `-`); one already taken by `mcp.json`, or by a different server added on the connection, is refused with `-32602`.
 - **Sub-agents** are ACP child sessions, announced with `subagent_update`. A child only accepts `session/cancel`.
 - **Titles** arrive as `session_info_update`: the first line of the first message right away, then a short title written by a small model (see `titles` in [Configuration](configuration.md)).
 
@@ -23,7 +24,7 @@ v1 clients get the same sessions, tools and approvals, in v1's shape:
 - **Modes:** the permission modes (`ask`, `auto`, `yolo`, `read-only`) are also session `modes`, kept in step with the `mode` config option.
 - **Approvals:** the tool call is sent as `pending` first, then `session/request_permission` refers to it.
 - **Sub-agents** appear as child sessions only when the client advertises `subagents`. Otherwise their approvals are asked on the root session and their other updates are not sent; the parent's `agent` tool call carries the report. Notices are sent only when the client advertises `session.notices`.
-- **MCP servers** listed in `session/new` or `session/load` are ignored; configure them in oi (see [MCP](mcp.md)).
+- **MCP servers** in `session/new`, `session/load` and `session/resume` are added as above. A stdio server has no `type` in v1; `sse` servers are refused (`mcpCapabilities` advertises `http` only).
 
 ## HTTP (`oi serve`)
 
