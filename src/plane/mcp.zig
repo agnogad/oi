@@ -1,7 +1,10 @@
 //! MCP supervisor: a lazy pool of MCP servers, over stdio or streamable
 //! HTTP (2025-06-18).
 //!
-//!  * Config lives in ~/.config/oi/mcp.json and <cwd>/.oi/mcp.json.
+//!  * Config lives in ~/.config/oi/mcp.json and <project>/.oi/mcp.json.
+//!    A project's servers serve the sessions whose cwd is that project; a
+//!    session elsewhere loads its own project's file on first use. ACP
+//!    clients add servers of their own to a session (addAcpServers).
 //!    Plaintext credentials are rejected: env values and HTTP headers must
 //!    be {"env": "VAR"} or {"keychain": "name"} refs unless the name and
 //!    value are obviously not secret.
@@ -27,9 +30,12 @@ const platform = @import("../platform.zig");
 const Store = @import("../Store.zig");
 const Kernel = @import("../Kernel.zig");
 const oauth = @import("../oauth.zig");
+const gate = @import("../gate.zig");
 const mhttp = @import("mcp_http.zig");
 const Cont = Kernel.Cont;
 const Result = Kernel.Result;
+/// The session a lookup is for (Kernel.SessionRef).
+const Who = Kernel.SessionRef;
 
 pub const protocol_version = "2025-06-18";
 /// Versions an HTTP server may answer initialize with.
@@ -86,10 +92,24 @@ pub const Server = struct {
     headers: []const EnvRef = &.{},
     oauth: OAuthConfig = .{},
     description: []const u8 = "",
-    /// Added by an ACP client (session/new, session/resume): its env and
-    /// headers are literals the client owns, and it never loads OAuth
-    /// tokens stored under its name.
+    /// Added by an ACP client (session/new, session/resume, session/load):
+    /// its env and headers are literals the client owns, it never loads
+    /// OAuth tokens stored under its name, and only `owners` see it.
     acp: bool = false,
+    /// The catalog cache key ("" = the name). An ACP server's is
+    /// "acp:<name>:<digest of its definition and cwd>", so servers that
+    /// share a name in different sessions keep separate catalogs.
+    key: []const u8 = "",
+    /// stdio: where it starts and the root it reports ("" = oi's cwd). An
+    /// ACP server runs in the cwd of the session that added it.
+    cwd: []const u8 = "",
+    /// ACP: the root sessions that use it (kernel arena).
+    owners: std.ArrayList([]const u8) = .empty,
+    /// ACP: no session uses it and a job stops it (main thread).
+    retired: bool = false,
+    /// The project whose .oi/mcp.json defines it (Supervisor.projects; 0 =
+    /// the user's mcp.json, which serves every session).
+    project: u32 = 0,
 
     /// Held by the worker job talking to the server.
     mu: Io.Mutex = .init,
@@ -136,28 +156,95 @@ pub const Info = struct {
 
 pub const Supervisor = struct {
     servers: std.ArrayList(*Server) = .empty,
+    /// Canonical project directories whose mcp.json was read; project id i
+    /// is projects[i - 1] (kernel arena).
+    projects: std.ArrayList([]const u8) = .empty,
+    /// A session cwd as given -> its project id (kernel arena).
+    dirs: std.StringHashMapUnmanaged(u32) = .empty,
 
     /// Loads both mcp.json files (kernel arena). A bad file is a hard error:
     /// running with a half-understood credential policy is worse than not
     /// running.
     pub fn loadConfig(sup: *Supervisor, k: *Kernel, diag: *Kernel.Diagnostic) error{ InvalidConfig, OutOfMemory }!void {
         const a = k.arena.allocator();
-        const files = [_][]const u8{
-            try util.join(a, &.{ try util.configHome(a, k.env), "mcp.json" }),
-            try util.join(a, &.{ k.cfg.cwd, ".oi", "mcp.json" }),
+        // oi's own cwd is project 1; its servers keep their names as cache keys
+        const startup = try sup.addProject(k, k.cfg.cwd);
+        const files = [_]struct { path: []const u8, project: u32 }{
+            .{ .path = try util.join(a, &.{ try util.configHome(a, k.env), "mcp.json" }), .project = 0 },
+            .{ .path = try util.join(a, &.{ k.cfg.cwd, ".oi", "mcp.json" }), .project = startup },
         };
-        for (files) |path| {
-            const data = util.readFile(a, k.io, path, 4 << 20) orelse continue;
-            const v = json.parseOrNull(a, data) orelse return diag.set("{s}: invalid JSON", .{path});
-            const servers = json.get(v, "servers") orelse json.get(v, "mcpServers") orelse continue;
-            if (servers != .object) continue;
-            var it = servers.object.iterator();
-            while (it.next()) |e| {
-                if (try sup.addServer(a, e.key_ptr.*, e.value_ptr.*)) |msg| {
-                    return diag.set("{s}: server \"{s}\": {s}", .{ path, e.key_ptr.*, msg });
-                }
+        for (files) |f| {
+            const first = sup.servers.items.len;
+            if (try sup.loadFile(a, k, f.path)) |msg| return diag.set("{s}", .{msg});
+            for (sup.servers.items[first..]) |srv| srv.project = f.project;
+        }
+    }
+
+    /// Adds one mcp.json file's servers (none when it is missing). Returns
+    /// why the file was rejected.
+    fn loadFile(sup: *Supervisor, a: Allocator, k: *Kernel, path: []const u8) Allocator.Error!?[]const u8 {
+        const data = util.readFile(a, k.io, path, 4 << 20) orelse return null;
+        const v = json.parseOrNull(a, data) orelse return try std.fmt.allocPrint(a, "{s}: invalid JSON", .{path});
+        const servers = json.get(v, "servers") orelse json.get(v, "mcpServers") orelse return null;
+        if (servers != .object) return null;
+        var it = servers.object.iterator();
+        while (it.next()) |e| {
+            if (try sup.addServer(a, e.key_ptr.*, e.value_ptr.*)) |msg| {
+                return try std.fmt.allocPrint(a, "{s}: server \"{s}\": {s}", .{ path, e.key_ptr.*, msg });
             }
         }
+        return null;
+    }
+
+    /// Registers a project directory; returns its id (an alias of a known
+    /// directory gets that directory's id).
+    fn addProject(sup: *Supervisor, k: *Kernel, dir: []const u8) Allocator.Error!u32 {
+        const ka = k.arena.allocator();
+        const canon = gate.canonicalPath(ka, k.io, k.env, "/", dir) catch dir;
+        const id: u32 = for (sup.projects.items, 1..) |known, i| {
+            if (std.mem.eql(u8, known, canon)) break @intCast(i);
+        } else blk: {
+            try sup.projects.append(ka, canon);
+            break :blk @intCast(sup.projects.items.len);
+        };
+        try sup.dirs.put(ka, try ka.dupe(u8, dir), id);
+        return id;
+    }
+
+    /// Loads the .oi/mcp.json of a session's cwd the first time it is seen
+    /// (main thread). Its servers run in that directory and serve only
+    /// sessions there. A bad file is skipped with a notice.
+    pub fn ensureProject(sup: *Supervisor, k: *Kernel, cwd: []const u8) void {
+        if (cwd.len == 0 or sup.dirs.contains(cwd)) return;
+        const before = sup.projects.items.len;
+        const id = sup.addProject(k, cwd) catch return;
+        if (sup.projects.items.len == before) return; // an alias of a known project
+        const ka = k.arena.allocator();
+        const dir = sup.projects.items[id - 1];
+        const path = util.join(ka, &.{ dir, ".oi", "mcp.json" }) catch return;
+        // all or nothing
+        var file: Supervisor = .{};
+        if (file.loadFile(ka, k, path) catch return) |msg| {
+            k.notice("", "MCP servers of {s} not loaded: {s}", .{ dir, msg });
+            return;
+        }
+        for (file.servers.items) |srv| {
+            srv.project = id;
+            srv.cwd = dir;
+            srv.key = scopedKey(ka, "proj", srv) catch continue;
+            sup.servers.append(ka, srv) catch return;
+        }
+    }
+
+    /// True when `who` may use `s`: the user's servers serve everyone, a
+    /// project's serve the sessions in it, an ACP server its owners.
+    pub fn visible(sup: *const Supervisor, s: *const Server, who: Who) bool {
+        if (s.acp) {
+            for (s.owners.items) |o| if (std.mem.eql(u8, o, who.sid)) return true;
+            return false;
+        }
+        if (s.project == 0) return true;
+        return (sup.dirs.get(who.cwd) orelse 0) == s.project;
     }
 
     /// Validates and adds one server definition (strings borrowed from `sv`,
@@ -229,29 +316,39 @@ pub const Supervisor = struct {
         return null;
     }
 
-    /// Adds the `mcpServers` of an ACP session/new or session/resume
-    /// request. They join the pool for the rest of the process, next to the
-    /// mcp.json servers; a server this connection already added with the
-    /// same definition is reused. The client owns the env and header
-    /// values, so plaintext credentials are accepted and every value is
-    /// redacted like a resolved ref. The whole list is checked before any
-    /// server is added. `untyped`: the transport of a server without a
-    /// `type` ("stdio" in ACP v1, "" in v2, where it is required). Returns
-    /// why it was rejected (main thread).
-    pub fn addAcpServers(sup: *Supervisor, k: *Kernel, a: Allocator, list: []const json.Value, untyped: []const u8) Allocator.Error!?[]const u8 {
-        const parsed = try a.alloc(Server, list.len);
-        for (list, parsed, 0..) |sv, *s, i| {
-            if (try parseAcpServer(a, sv, s, untyped)) |msg| return msg;
-            for (parsed[0..i]) |*prev| {
-                if (std.mem.eql(u8, prev.name, s.name)) return try std.fmt.allocPrint(a, "MCP server name \"{s}\" is used twice", .{s.name});
-            }
-            const old = sup.server(s.name) orelse continue;
-            if (!old.acp) return try std.fmt.allocPrint(a, "MCP server name \"{s}\" is taken by a server in mcp.json", .{s.name});
-            if (!sameAcpServer(old, s)) return try std.fmt.allocPrint(a, "MCP server \"{s}\" was added on this connection with a different definition", .{s.name});
-        }
+    /// The options of `addAcpServers`.
+    pub const AcpOpts = struct {
+        /// The root session the servers are for.
+        sid: []const u8,
+        /// The session's cwd: where its stdio servers run.
+        cwd: []const u8,
+        /// The transport of a server without a `type` ("stdio" in ACP v1;
+        /// "" in v2, where it is required).
+        untyped: []const u8 = "",
+    };
+
+    /// Sets the MCP servers of an ACP session (session/new, session/resume,
+    /// session/load): the list replaces the ones the session had. Only that
+    /// session and its sub-agents see them, next to the mcp.json servers.
+    /// Sessions that send the same definition from the same cwd share one
+    /// server. The client owns the env and header values, so plaintext
+    /// credentials are accepted and every value is redacted like a resolved
+    /// ref. The whole list is checked before anything changes. Returns why
+    /// it was rejected (main thread).
+    pub fn addAcpServers(sup: *Supervisor, k: *Kernel, a: Allocator, list: []const json.Value, opts: AcpOpts) Allocator.Error!?[]const u8 {
+        sup.ensureProject(k, opts.cwd);
+        var parsed: []Server = &.{};
+        if (try sup.parseAcpList(a, list, opts, &parsed)) |msg| return msg;
         const ka = k.arena.allocator();
-        for (parsed) |*s| {
-            if (sup.server(s.name) != null) continue;
+        sup.dropSession(opts.sid);
+        defer sup.retireUnused(k);
+        const owner = try ka.dupe(u8, opts.sid);
+        next: for (parsed) |*s| {
+            for (sup.servers.items) |old| if (old.acp and sameAcpServer(old, s)) {
+                try old.owners.append(ka, owner);
+                old.retired = false;
+                continue :next;
+            };
             const added = try ka.create(Server);
             added.* = .{
                 .name = try ka.dupe(u8, s.name),
@@ -262,40 +359,112 @@ pub const Supervisor = struct {
                 .url = try ka.dupe(u8, s.url),
                 .headers = try dupeRefs(ka, s.headers),
                 .acp = true,
+                .key = try scopedKey(ka, "acp", s),
+                .cwd = try ka.dupe(u8, s.cwd),
             };
+            try added.owners.append(ka, owner);
             for (added.env) |e| k.secrets.add(ka, k.io, e.name, e.literal);
             for (added.headers) |h| {
                 k.secrets.add(ka, k.io, h.name, h.literal);
                 // "Bearer <token>": the token alone is the credential too
                 if (looksLikeAuthValue(h.literal)) k.secrets.add(ka, k.io, h.name, util.trimSpace(h.literal[std.mem.findScalar(u8, h.literal, ' ').? + 1 ..]));
             }
-            // a catalog cached under this name may be another server's
-            k.store.catalogPut(added.name, &.{}) catch {};
+            // the tool list may have changed since another process cached it
+            k.store.catalogPut(added.key, &.{}) catch {};
             try sup.servers.append(ka, added);
         }
         return null;
     }
 
-    pub fn server(sup: *const Supervisor, name: []const u8) ?*Server {
-        for (sup.servers.items) |s| if (std.mem.eql(u8, s.name, name)) return s;
+    /// Checks a session's `mcpServers` without adding them (for a session
+    /// that does not exist yet). Returns why they would be rejected.
+    pub fn checkAcpServers(sup: *Supervisor, k: *Kernel, a: Allocator, list: []const json.Value, cwd: []const u8, untyped: []const u8) Allocator.Error!?[]const u8 {
+        sup.ensureProject(k, cwd);
+        var parsed: []Server = &.{};
+        return sup.parseAcpList(a, list, .{ .sid = "", .cwd = cwd, .untyped = untyped }, &parsed);
+    }
+
+    fn parseAcpList(sup: *const Supervisor, a: Allocator, list: []const json.Value, opts: AcpOpts, out: *[]Server) Allocator.Error!?[]const u8 {
+        const parsed = try a.alloc(Server, list.len);
+        for (list, parsed, 0..) |sv, *s, i| {
+            if (try parseAcpServer(a, sv, s, opts.untyped)) |msg| return msg;
+            for (parsed[0..i]) |*prev| {
+                if (std.mem.eql(u8, prev.name, s.name)) return try std.fmt.allocPrint(a, "MCP server name \"{s}\" is used twice", .{s.name});
+            }
+            // the user's and the session project's mcp.json servers
+            if (sup.serverFor(s.name, .{ .cwd = opts.cwd }) != null) return try std.fmt.allocPrint(a, "MCP server name \"{s}\" is taken by a server in mcp.json", .{s.name});
+            if (s.transport == .stdio) s.cwd = opts.cwd;
+        }
+        out.* = parsed;
         return null;
     }
 
-    /// Every cached catalog row (main thread).
-    pub fn allRows(sup: *const Supervisor, k: *Kernel, a: Allocator) []const Store.CatalogRow {
+    /// A session ended (session/close): its ACP servers are no longer
+    /// offered to it, and those no session uses are stopped.
+    pub fn closeSession(sup: *Supervisor, k: *Kernel, sid: []const u8) void {
+        sup.dropSession(sid);
+        sup.retireUnused(k);
+    }
+
+    /// Stops the ACP servers no session uses, each on a job once its
+    /// current call is done (the main thread never waits). One that a
+    /// session takes up again starts anew on first use.
+    fn retireUnused(sup: *Supervisor, k: *Kernel) void {
+        for (sup.servers.items) |s| {
+            if (!s.acp or s.retired or s.owners.items.len > 0) continue;
+            s.retired = true;
+            k.spawn(.init(s, retired), retireJob, Worker{ .k = k, .server = s });
+        }
+    }
+
+    fn dropSession(sup: *Supervisor, sid: []const u8) void {
+        for (sup.servers.items) |s| {
+            var i: usize = 0;
+            while (i < s.owners.items.len) {
+                if (std.mem.eql(u8, s.owners.items[i], sid)) _ = s.owners.swapRemove(i) else i += 1;
+            }
+        }
+    }
+
+    /// The server named `name` in the user's or oi's own project's
+    /// mcp.json (`oi mcp`; sessions use `serverFor`).
+    pub fn server(sup: *const Supervisor, name: []const u8) ?*Server {
+        for (sup.servers.items) |s| if (!s.acp and s.project <= 1 and std.mem.eql(u8, s.name, name)) return s;
+        return null;
+    }
+
+    /// The server named `name` that `who` may use (the user's mcp.json
+    /// first, as it always was).
+    pub fn serverFor(sup: *const Supervisor, name: []const u8, who: Who) ?*Server {
+        for (sup.servers.items) |s| if (std.mem.eql(u8, s.name, name) and sup.visible(s, who)) return s;
+        return null;
+    }
+
+    /// True when `who` may use any server.
+    pub fn anyFor(sup: *const Supervisor, who: Who) bool {
+        for (sup.servers.items) |s| if (sup.visible(s, who)) return true;
+        return false;
+    }
+
+    /// Every cached catalog row of the servers `who` may use (main
+    /// thread); `server` is the server's name.
+    pub fn allRows(sup: *const Supervisor, k: *Kernel, a: Allocator, who: Who) []const Store.CatalogRow {
         var out: std.ArrayList(Store.CatalogRow) = .empty;
         for (sup.servers.items) |s| {
-            const rows = k.store.catalogGet(a, s.name) catch continue;
+            if (!sup.visible(s, who)) continue;
+            const rows = k.store.catalogGet(a, catalogKey(s)) catch continue;
+            for (rows) |*r| r.server = s.name;
             out.appendSlice(a, rows) catch break;
         }
         return out.items;
     }
 
-    /// The cached catalog row for "mcp__server__tool" (main thread).
-    pub fn lookup(sup: *const Supervisor, k: *Kernel, a: Allocator, full: []const u8) ?Store.CatalogRow {
+    /// The cached catalog row for "mcp__server__tool" for `who` (main
+    /// thread).
+    pub fn lookup(sup: *const Supervisor, k: *Kernel, a: Allocator, full: []const u8, who: Who) ?Store.CatalogRow {
         const n = splitName(full) orelse return null;
-        if (sup.server(n.server) == null) return null;
-        const rows = k.store.catalogGet(a, n.server) catch return null;
+        const s = sup.serverFor(n.server, who) orelse return null;
+        const rows = k.store.catalogGet(a, catalogKey(s)) catch return null;
         for (rows) |r| if (std.mem.eql(u8, r.name, n.tool)) return r;
         return null;
     }
@@ -315,9 +484,10 @@ pub const Supervisor = struct {
 
     /// The `instructions` of every initialized server, one "## <server>"
     /// section each ("" when none). Main thread; allocated in `a`.
-    pub fn instructions(sup: *const Supervisor, k: *Kernel, a: Allocator) []const u8 {
+    pub fn instructions(sup: *const Supervisor, k: *Kernel, a: Allocator, who: Who) []const u8 {
         var b: std.ArrayList(u8) = .empty;
         for (sup.servers.items) |s| {
+            if (!sup.visible(s, who)) continue;
             s.secrets_mu.lockUncancelable(k.io);
             defer s.secrets_mu.unlock(k.io);
             const text = util.trimSpace(s.instructions.items);
@@ -343,14 +513,15 @@ pub const Supervisor = struct {
     /// Connects (in parallel) to every configured server whose catalog is
     /// not cached yet, stores the catalogs, then settles `cont` (`ok` with
     /// "" or a note naming the servers that failed).
-    pub fn ensureCatalogs(sup: *Supervisor, k: *Kernel, cont: Cont) void {
+    pub fn ensureCatalogs(sup: *Supervisor, k: *Kernel, who: Who, cont: Cont) void {
         var scratch: std.heap.ArenaAllocator = .init(k.gpa);
         defer scratch.deinit();
         const batch = k.gpa.create(Batch) catch return k.complete(cont, .failure("out of memory"));
         batch.* = .{ .cont = cont };
         for (sup.servers.items) |s| {
+            if (!sup.visible(s, who)) continue;
             applyListChanged(s, k);
-            const rows = k.store.catalogGet(scratch.allocator(), s.name) catch &.{};
+            const rows = k.store.catalogGet(scratch.allocator(), catalogKey(s)) catch &.{};
             if (rows.len > 0) continue;
             prepare(s, k) catch continue;
             const job = k.gpa.create(CatalogJob) catch continue;
@@ -368,41 +539,41 @@ pub const Supervisor = struct {
     /// where the envelope is {"content": "<text>", "images": [{"media_type",
     /// "data"}]} (images omitted when none). A transport failure is a plain
     /// message with ok = false.
-    pub fn call(sup: *Supervisor, k: *Kernel, server_name: []const u8, tool: []const u8, input: json.Value, cont: Cont) void {
+    pub fn call(sup: *Supervisor, k: *Kernel, server_name: []const u8, who: Who, tool: []const u8, input: json.Value, cont: Cont) void {
         var tmp: std.heap.ArenaAllocator = .init(k.gpa);
         defer tmp.deinit();
         const text = json.stringify(tmp.allocator(), input) catch "{}";
-        startOp(sup, k, server_name, .call, cont, &.{ tool, text });
+        startOp(sup, k, server_name, who, .call, cont, &.{ tool, text });
     }
 
     /// Lists resources of one server, or of every server advertising them
     /// when `server_name` is "". Success text:
     /// {"resources": [{"server","uri","name","description","mimeType"}],
     ///  "errors": "<servers that failed, or empty>"}.
-    pub fn listResources(sup: *Supervisor, k: *Kernel, server_name: []const u8, cont: Cont) void {
-        fanOut(sup, k, server_name, .resources, cont);
+    pub fn listResources(sup: *Supervisor, k: *Kernel, server_name: []const u8, who: Who, cont: Cont) void {
+        fanOut(sup, k, server_name, who, .resources, cont);
     }
 
     /// Reads one resource; success text is the tool-result envelope, with a
     /// "--- <uri>" header per item when there are several.
-    pub fn readResource(sup: *Supervisor, k: *Kernel, server_name: []const u8, uri: []const u8, cont: Cont) void {
-        startOp(sup, k, server_name, .read_resource, cont, &.{uri});
+    pub fn readResource(sup: *Supervisor, k: *Kernel, server_name: []const u8, who: Who, uri: []const u8, cont: Cont) void {
+        startOp(sup, k, server_name, who, .read_resource, cont, &.{uri});
     }
 
     /// Lists prompts of every server advertising them. Success text:
     /// {"prompts": [{"server","name","description","arguments":
     ///  [{"name","description","required"}]}], "errors": "..."}.
-    pub fn listPrompts(sup: *Supervisor, k: *Kernel, cont: Cont) void {
-        fanOut(sup, k, "", .prompts, cont);
+    pub fn listPrompts(sup: *Supervisor, k: *Kernel, who: Who, cont: Cont) void {
+        fanOut(sup, k, "", who, .prompts, cont);
     }
 
     /// Expands a prompt; `args` is an object of strings. Success text:
     /// {"messages": [{"role": "user"|"assistant", "text"}], "images": [...]}.
-    pub fn getPrompt(sup: *Supervisor, k: *Kernel, server_name: []const u8, name: []const u8, args: json.Value, cont: Cont) void {
+    pub fn getPrompt(sup: *Supervisor, k: *Kernel, server_name: []const u8, who: Who, name: []const u8, args: json.Value, cont: Cont) void {
         var tmp: std.heap.ArenaAllocator = .init(k.gpa);
         defer tmp.deinit();
         const text = json.stringify(tmp.allocator(), if (args == .object) args else json.emptyObject()) catch "{}";
-        startOp(sup, k, server_name, .get_prompt, cont, &.{ name, text });
+        startOp(sup, k, server_name, who, .get_prompt, cont, &.{ name, text });
     }
 
     // ---- CLI (oi mcp ...) ------------------------------------------------------------
@@ -416,7 +587,7 @@ pub const Supervisor = struct {
         var width: usize = 4;
         for (sup.servers.items) |s| width = @max(width, s.name.len);
         for (sup.servers.items) |s| {
-            const rows = k.store.catalogGet(a, s.name) catch &.{};
+            const rows = k.store.catalogGet(a, catalogKey(s)) catch &.{};
             var cat_buf: [32]u8 = undefined;
             const catalog = if (rows.len > 0) (std.fmt.bufPrint(&cat_buf, "{d} tool{s} cached", .{ rows.len, if (rows.len == 1) "" else "s" }) catch "cached") else "not cached";
             try w.writeAll(s.name);
@@ -455,7 +626,7 @@ pub const Supervisor = struct {
             .redirect_port = s.oauth.redirect_port,
         }, w)) |e| return e;
         // a new identity may see other tools
-        k.store.catalogPut(s.name, &.{}) catch {};
+        k.store.catalogPut(catalogKey(s), &.{}) catch {};
         return null;
     }
 
@@ -575,7 +746,7 @@ fn acpServerName(a: Allocator, label: []const u8) Allocator.Error![]const u8 {
 }
 
 fn sameAcpServer(x: *const Server, y: *const Server) bool {
-    return x.transport == y.transport and std.mem.eql(u8, x.command, y.command) and std.mem.eql(u8, x.url, y.url) and
+    return std.mem.eql(u8, x.name, y.name) and x.transport == y.transport and std.mem.eql(u8, x.command, y.command) and std.mem.eql(u8, x.url, y.url) and std.mem.eql(u8, x.cwd, y.cwd) and
         sameStrings(x.args, y.args) and sameRefs(x.env, y.env) and sameRefs(x.headers, y.headers);
 }
 
@@ -651,7 +822,57 @@ fn prepare(s: *Server, k: *Kernel) Allocator.Error!void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(a, s.command);
     try argv.appendSlice(a, s.args);
-    s.argv = try sandbox.wrap(k, a, k.base, argv.items, &.{});
+    // a server run in a session's cwd may write there, like that session's shell
+    const extra: []const []const u8 = if (s.cwd.len > 0) &.{gate.canonicalPath(a, k.io, k.env, "/", s.cwd) catch s.cwd} else &.{};
+    s.argv = try sandbox.wrap(k, a, k.base, argv.items, extra);
+}
+
+/// The directory a stdio server runs in and reports as its root.
+fn workDir(s: *const Server, k: *const Kernel) []const u8 {
+    return if (s.cwd.len > 0) s.cwd else k.cfg.cwd;
+}
+
+fn catalogKey(s: *const Server) []const u8 {
+    return if (s.key.len > 0) s.key else s.name;
+}
+
+/// Stops an ACP server no session uses (worker).
+fn retireJob(_: Allocator, w: Worker) Result {
+    w.server.mu.lockUncancelable(w.k.io);
+    defer w.server.mu.unlock(w.k.io);
+    stop(w.server, w.k);
+    return .success("");
+}
+
+fn retired(_: *Server, _: *Kernel, _: Result) void {}
+
+/// "<prefix>:<name>:<digest>" over the definition and cwd: the catalog
+/// key of an ACP or other-project server (no secret in it).
+fn scopedKey(a: Allocator, prefix: []const u8, s: *const Server) Allocator.Error![]const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const parts = [_][]const u8{ @tagName(s.transport), s.command, s.url, s.cwd };
+    for (parts) |x| {
+        h.update(x);
+        h.update("\x00");
+    }
+    for (s.args) |x| {
+        h.update(x);
+        h.update("\x00");
+    }
+    for ([_][]const EnvRef{ s.env, s.headers }) |refs| {
+        h.update("\x01");
+        for (refs) |r| {
+            h.update(r.name);
+            h.update("\x00");
+            for ([_][]const u8{ r.literal, r.env, r.keychain, r.prefix }) |x| {
+                h.update(x);
+                h.update("\x00");
+            }
+        }
+    }
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.fmt.allocPrint(a, "{s}:{s}:{s}", .{ prefix, s.name, &std.fmt.bytesToHex(d[0..8].*, .lower) });
 }
 
 /// Moves credentials resolved by a worker into the kernel's redaction set.
@@ -669,7 +890,7 @@ fn drainSecrets(s: *Server, k: *Kernel) void {
 /// Drops the cached catalog of a server that announced a new tool list
 /// (main thread).
 fn applyListChanged(s: *Server, k: *Kernel) void {
-    if (s.tools_changed.swap(false, .acq_rel)) k.store.catalogPut(s.name, &.{}) catch {};
+    if (s.tools_changed.swap(false, .acq_rel)) k.store.catalogPut(catalogKey(s), &.{}) catch {};
 }
 
 /// Tracks a credential for redaction (worker; drained on the main thread).
@@ -767,7 +988,7 @@ const CatalogJob = struct {
                 const schema = json.stringify(a, json.get(t, "schema") orelse .null) catch "null";
                 rows.append(a, .{ .server = s.name, .name = json.str(t, "name"), .description = json.str(t, "description"), .schema = schema }) catch break;
             }
-            k.store.catalogPut(s.name, rows.items) catch {};
+            k.store.catalogPut(catalogKey(s), rows.items) catch {};
         } else {
             if (batch.errors.items.len > 0) batch.errors.appendSlice(k.gpa, "; ") catch {};
             batch.errors.print(k.gpa, "{s}: {s}", .{ s.name, util.firstLine(r.text, 200) }) catch {};
@@ -852,8 +1073,8 @@ const Op = struct {
 };
 
 /// Starts an Op on a worker (main thread); `args` are copied.
-fn startOp(sup: *Supervisor, k: *Kernel, server_name: []const u8, kind: OpKind, cont: Cont, args: []const []const u8) void {
-    const s = sup.server(server_name) orelse {
+fn startOp(sup: *Supervisor, k: *Kernel, server_name: []const u8, who: Who, kind: OpKind, cont: Cont, args: []const []const u8) void {
+    const s = sup.serverFor(server_name, who) orelse {
         var buf: [256]u8 = undefined;
         return k.complete(cont, .failure(std.fmt.bufPrint(&buf, "unknown MCP server \"{s}\"", .{server_name}) catch "unknown MCP server"));
     };
@@ -985,10 +1206,11 @@ fn finishFan(fan: *Fan, k: *Kernel) void {
     cont.run(k, .success(text));
 }
 
-fn fanOut(sup: *Supervisor, k: *Kernel, server_name: []const u8, kind: ListKind, cont: Cont) void {
+fn fanOut(sup: *Supervisor, k: *Kernel, server_name: []const u8, who: Who, kind: ListKind, cont: Cont) void {
     const fan = k.gpa.create(Fan) catch return k.complete(cont, .failure("out of memory"));
     fan.* = .{ .kind = kind, .strict = server_name.len > 0, .cont = cont };
     for (sup.servers.items) |s| {
+        if (!sup.visible(s, who)) continue;
         if (fan.strict and !std.mem.eql(u8, s.name, server_name)) continue;
         if (!fan.strict) {
             // a server known to lack the capability is not worth a job
@@ -1204,7 +1426,7 @@ fn startStdio(s: *Server, k: *Kernel, a: Allocator) ?[]const u8 {
     }
     const child = std.process.spawn(io, .{
         .argv = s.argv,
-        .cwd = .{ .path = k.cfg.cwd },
+        .cwd = .{ .path = workDir(s, k) },
         .environ_map = &env,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -1350,8 +1572,9 @@ fn serverMessage(s: *Server, k: *Kernel, a: Allocator, v: json.Value) ?[]const u
         return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":{{}}}}", .{json.fmtValue(rid)}) catch null;
     }
     if (std.mem.eql(u8, m, "roots/list")) {
-        const uri = fileUri(a, k.cfg.cwd) catch return null;
-        return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":{{\"roots\":[{{\"uri\":{f},\"name\":{f}}}]}}}}", .{ json.fmtValue(rid), json.fmtString(uri), json.fmtString(util.basename(k.cfg.cwd)) }) catch null;
+        const dir = workDir(s, k);
+        const uri = fileUri(a, dir) catch return null;
+        return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":{{\"roots\":[{{\"uri\":{f},\"name\":{f}}}]}}}}", .{ json.fmtValue(rid), json.fmtString(uri), json.fmtString(util.basename(dir)) }) catch null;
     }
     return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32601,\"message\":\"{s} is not supported by oi\"}}}}", .{ json.fmtValue(rid), m }) catch null;
 }
@@ -1739,6 +1962,54 @@ test "acp server config" {
     try std.testing.expectEqualStrings("/usr/bin/mcp", v1.command);
     try std.testing.expectEqualStrings("Bearer abc", http.headers[0].literal);
     try std.testing.expect(!sameAcpServer(&stdio, &http));
+}
+
+test "servers belong to sessions and projects" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sup: Supervisor = .{};
+    // the user's mcp.json serves everyone; a project's, the sessions in it
+    var user: Server = .{ .name = "user", .command = "/usr/bin/u" };
+    var db1: Server = .{ .name = "db", .command = "/usr/bin/db", .project = 1 };
+    var db2: Server = .{ .name = "db", .command = "/usr/bin/db", .project = 2, .cwd = "/p/two" };
+    // ACP servers serve the sessions that were given them
+    var x: Server = .{ .name = "web", .command = "/usr/bin/mcp", .cwd = "/p/one", .acp = true };
+    var y: Server = .{ .name = "web", .command = "/usr/bin/mcp", .cwd = "/p/two", .acp = true };
+    try x.owners.append(a, "s_a");
+    try y.owners.append(a, "s_b");
+    try sup.servers.appendSlice(a, &.{ &user, &db1, &db2, &x, &y });
+    try sup.projects.appendSlice(a, &.{ "/p/one", "/p/two" });
+    try sup.dirs.put(a, "/p/one", 1);
+    try sup.dirs.put(a, "/p/one/", 1); // an alias
+    try sup.dirs.put(a, "/p/two", 2);
+    const a1: Who = .{ .sid = "s_a", .cwd = "/p/one" };
+    const b2: Who = .{ .sid = "s_b", .cwd = "/p/two" };
+
+    try std.testing.expect(sup.serverFor("user", .{}) == &user);
+    try std.testing.expect(sup.serverFor("db", .{}) == null);
+    try std.testing.expect(sup.serverFor("db", a1) == &db1);
+    try std.testing.expect(sup.serverFor("db", .{ .cwd = "/p/one/" }) == &db1);
+    try std.testing.expect(sup.serverFor("db", b2) == &db2);
+    try std.testing.expect(sup.serverFor("web", .{ .cwd = "/p/one" }) == null);
+    try std.testing.expect(sup.serverFor("web", a1) == &x);
+    try std.testing.expect(sup.serverFor("web", b2) == &y);
+    try std.testing.expect(sup.server("web") == null); // oi mcp: no ACP servers
+    try std.testing.expect(sup.server("db") == &db1); // nor other projects'
+    // the same definition from another cwd is another server, with its own catalog
+    try std.testing.expect(!sameAcpServer(&x, &y));
+    const kx = try scopedKey(a, "acp", &x);
+    try std.testing.expect(std.mem.startsWith(u8, kx, "acp:web:"));
+    try std.testing.expect(!std.mem.eql(u8, kx, try scopedKey(a, "acp", &y)));
+    var x2 = x;
+    x2.owners = .empty;
+    try std.testing.expect(sameAcpServer(&x, &x2));
+    try std.testing.expectEqualStrings(kx, try scopedKey(a, "acp", &x2));
+
+    sup.dropSession("s_a");
+    try std.testing.expect(sup.serverFor("web", a1) == null);
+    try std.testing.expect(sup.anyFor(a1)); // user and db still
+    try std.testing.expect(sup.serverFor("web", b2) == &y);
 }
 
 test "content envelope" {

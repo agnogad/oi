@@ -784,7 +784,7 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
         var n: usize = 0;
         for (list) |t| {
             if (std.mem.findScalar(u8, t, '*') != null) continue;
-            const r = dispatch.resolve(k, t);
+            const r = dispatch.resolve(k, t, .of(parent));
             if (r.kind != .plugin and r.kind != .mcp) continue;
             try names.print(a, "{s}{f}", .{ if (n > 0) "," else "", json.fmtString(t) });
             n += 1;

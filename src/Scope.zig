@@ -123,7 +123,8 @@ pub const Options = struct {
 
 /// Creates a scope (refs = 1) and registers it with the kernel. A child
 /// (`opts.parent`) inherits cwd, model and effort unless overridden, and
-/// retains its parent.
+/// retains its parent. A root scope works in its session's cwd (a client
+/// may have created the session in another project), else oi's.
 pub fn create(k: *Kernel, opts: Options) Allocator.Error!*Scope {
     const s = try k.gpa.create(Scope);
     errdefer k.gpa.destroy(s);
@@ -132,7 +133,7 @@ pub fn create(k: *Kernel, opts: Options) Allocator.Error!*Scope {
     const a = s.arena.allocator();
     const parent = opts.parent;
     s.sid = try a.dupe(u8, opts.sid);
-    s.cwd = try a.dupe(u8, opts.cwd orelse if (parent) |p| p.cwd else k.cfg.cwd);
+    s.cwd = try a.dupe(u8, opts.cwd orelse if (parent) |p| p.cwd else sessionCwd(k, a, opts.sid) orelse k.cfg.cwd);
     s.model = opts.model orelse if (parent) |p| p.model else k.model;
     s.effort = try a.dupe(u8, opts.effort orelse if (parent) |p| p.effort else k.cfg.effort);
     s.fast = opts.fast orelse if (parent) |p| p.fast else k.cfg.fast;
@@ -182,6 +183,13 @@ pub fn release(s: *Scope) void {
     s.arena.deinit();
     k.gpa.destroy(s);
     if (parent) |p| p.release();
+}
+
+/// The cwd a stored session was created in (null: none recorded).
+fn sessionCwd(k: *Kernel, a: Allocator, sid: []const u8) ?[]const u8 {
+    if (sid.len == 0) return null;
+    const info = (k.store.getSession(a, sid) catch return null) orelse return null;
+    return if (info.cwd.len > 0) info.cwd else null;
 }
 
 pub fn isRoot(s: *const Scope) bool {

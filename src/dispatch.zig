@@ -91,7 +91,9 @@ pub fn isDeferredCore(name: []const u8) bool {
     return false;
 }
 
-pub fn resolve(k: *Kernel, name: []const u8) Resolved {
+/// `who`: the session the call is made in (it decides which MCP servers
+/// count).
+pub fn resolve(k: *Kernel, name: []const u8, who: Kernel.SessionRef) Resolved {
     const eql = std.mem.eql;
     if (eql(u8, name, "read") or eql(u8, name, "grep") or eql(u8, name, "glob")) return .{ .kind = .core, .class = .read, .name = name, .taint = true, .envelope = true };
     if (eql(u8, name, "write") or eql(u8, name, "edit")) return .{ .kind = .core, .class = .write, .name = name, .envelope = true };
@@ -102,7 +104,7 @@ pub fn resolve(k: *Kernel, name: []const u8) Resolved {
     // a sub-agent's report is written after reading untrusted data
     if (eql(u8, name, subagent.tool_name)) return .{ .kind = .agent, .class = .meta, .name = name, .taint = true };
     if (k.ext) |e| {
-        if (e.vtable.resolve(e.ptr, name)) |r| return r;
+        if (e.vtable.resolve(e.ptr, name, who)) |r| return r;
     }
     return .{ .kind = .unknown, .name = name };
 }
@@ -244,7 +246,7 @@ fn startGated(k: *Kernel, dc: Ctx, name: []const u8, input: json.Value, cont: Co
     const sa = scratch.allocator();
     const s = dc.scope;
 
-    const tool = resolve(k, name);
+    const tool = resolve(k, name, .of(s));
     const p = k.gpa.create(Pending) catch {
         s.release();
         return cont.run(k, .failure("out of memory"));

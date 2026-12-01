@@ -321,13 +321,28 @@ pub const Cont = struct {
 
 /// The interface the QuickJS plane implements (plane.zig). Every entry runs
 /// on the main thread.
+/// The session a tool or MCP lookup is for: its root session and that
+/// session's cwd. It decides which MCP servers count: the user's, the
+/// project's (the cwd's .oi/mcp.json) and those an ACP client gave the
+/// session. The zero value means no session and no project.
+pub const SessionRef = struct {
+    sid: []const u8 = "",
+    cwd: []const u8 = "",
+
+    /// The root session of `s` (sub-agents use their root's servers).
+    pub fn of(s: *Scope) SessionRef {
+        const r = s.root();
+        return .{ .sid = r.sid, .cwd = r.cwd };
+    }
+};
+
 pub const Extension = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
-        /// Plugin and MCP tool lookup.
-        resolve: *const fn (ptr: *anyopaque, name: []const u8) ?dispatch.Resolved,
+        /// Plugin and MCP tool lookup for a session.
+        resolve: *const fn (ptr: *anyopaque, name: []const u8, who: SessionRef) ?dispatch.Resolved,
         /// Runs a meta, plugin or MCP tool; `cont` receives the dispatch result.
         start: *const fn (ptr: *anyopaque, dc: dispatch.Ctx, tool: dispatch.Resolved, input: json.Value, cont: Cont) void,
         /// True when a plugin registered a hook for this event (hooks.zig).
@@ -344,14 +359,16 @@ pub const Extension = struct {
         /// `/mcp__server__prompt args`: fetches the MCP prompt. Returns
         /// false when `name` is not an MCP prompt; otherwise `cont` later
         /// receives a `context` event payload {"text", "blocks"?}.
-        mcp_prompt: *const fn (ptr: *anyopaque, name: []const u8, args: []const u8, cont: Cont) bool,
-        /// Lists commands contributed by extensions (MCP prompts) for client
-        /// menus; `cont` receives {"commands": [{"name","description","argument_hint"}]}.
-        list_commands: *const fn (ptr: *anyopaque, cont: Cont) void,
+        mcp_prompt: *const fn (ptr: *anyopaque, name: []const u8, args: []const u8, who: SessionRef, cont: Cont) bool,
+        /// Lists commands contributed by extensions (MCP prompts) for a
+        /// session's client menus; `cont` receives {"commands":
+        /// [{"name","description","argument_hint"}]}.
+        list_commands: *const fn (ptr: *anyopaque, who: SessionRef, cont: Cont) void,
         /// Appends plugin prompt sections to the system prompt.
         extra_prompt: *const fn (ptr: *anyopaque, w: *Io.Writer) Io.Writer.Error!void,
-        /// Appends the meta tools and activated plugin / MCP tools.
-        extra_tools: *const fn (ptr: *anyopaque, arena: Allocator, path: []const Store.Event, tools: *json.Value) void,
+        /// Appends the meta tools and activated plugin / MCP tools of a
+        /// session.
+        extra_tools: *const fn (ptr: *anyopaque, arena: Allocator, path: []const Store.Event, who: SessionRef, tools: *json.Value) void,
         /// Drains JS microtasks, enforces deadlines; called every pump tick.
         pump: *const fn (ptr: *anyopaque) void,
         /// True while JS jobs can still make progress.

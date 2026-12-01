@@ -14,6 +14,7 @@ Configure servers in `.oi/mcp.json` or `~/.config/oi/mcp.json`. Use `command` fo
 
 - **Secrets** in `env` and `headers` must be `{"keychain": "name"}` (stored with `oi secret set name`) or `{"env": "VAR"}`, optionally with a `"prefix"` like `"Bearer "`. Plaintext is rejected, and secret values are redacted from output.
 - **Servers start lazily**, the first time one of their tools, resources or prompts is needed.
+- **A project's servers serve sessions in that project.** A session whose directory is another project (a client such as an editor or the web UI can start sessions anywhere) uses that project's `.oi/mcp.json` instead, and its stdio servers run there. The servers in `~/.config/oi/mcp.json` serve every session.
 - **Stdio servers run in the sandbox** when it's on, like `bash`. Remote servers must use `https` (plain `http` only for localhost) and are off with `--no-net`.
 - **Tool results** pass text and images to the model. Other content becomes a short placeholder.
 
@@ -35,4 +36,4 @@ oi mcp prompt <server> <name> [arg=value ...]
 
 MCP prompts are also available as `/mcp__server__prompt` in the UI.
 
-ACP clients can add servers of their own with `mcpServers` (see [Integrations](integrations.md)).
+ACP clients can give a session servers of its own with `mcpServers`; they run in the session's directory (see [Integrations](integrations.md)).

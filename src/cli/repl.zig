@@ -153,7 +153,7 @@ pub const Session = struct {
             return;
         };
         s.mcp_state = .fetching;
-        e.vtable.list_commands(e.ptr, .init(s, struct {
+        e.vtable.list_commands(e.ptr, .{ .cwd = s.k.cfg.cwd }, .init(s, struct {
             fn done(ss: *Session, k: *Kernel, r: Kernel.Result) void {
                 ss.mcp_state = .done;
                 const a = k.arena.allocator();

@@ -495,7 +495,7 @@ check "MCP call works" 'grep -q "echo: hi" <<<"$out"'
 check "injected credential redacted" 'grep -q "token is \[REDACTED:E2E_ECHO_TOKEN\]" <<<"$out"'
 check "MCP server sandboxed" 'grep -q "blocked: \[Errno 13\]" <<<"$out" && [ ! -e "$HOME/oi-mcp-escape.txt" ]'
 check "MCP from Codemode" 'grep -q "→ \"echo: from codemode\"" <<<"$out"'
-check "catalog cached in SQLite" '[ "$(sqlite3 "$OI_DB" "select count(*) from mcp_catalog where server='"'"'echo'"'"'")" = 3 ]'
+check "catalog cached in SQLite" '[ "$(sqlite3 "$OI_DB" "select count(*) from mcp_catalog where server='"'"'echo'"'"'")" = 4 ]'
 echo '{"servers":{"bad":{"command":"x","env":{"GITHUB_TOKEN":"ghp_abcdefghijklmnopqrstuvwxyz0123"}}}}' > "$W/.oi/mcp.json"
 out=$(SCRIPT=s4 run "$W" --yolo -p x 2>&1); rc=$?
 check "plaintext token in mcp.json rejected" '[ $rc -ne 0 ] && grep -q "plaintext credential" <<<"$out"' "$out"
@@ -549,14 +549,23 @@ check "config options switch and validate" 'grep -q "set model: openai/gpt-6.2-s
 
 W="$T/w4m"; mkdir -p "$W"
 mock s5m <<'EOF'
-{"tools":[{"name":"mcp__echo__echo","input":{"msg":"hi-acp"}},{"name":"mcp__echo__whoami","input":{}},{"name":"mcp__web-tools__whoami","input":{}}]}
+{"tools":[{"name":"mcp__echo__echo","input":{"msg":"hi-acp"}},{"name":"mcp__echo__whoami","input":{}},{"name":"mcp__web-tools__whoami","input":{}},{"name":"mcp__echo__where","input":{}}]}
 {"text":"Done."}
+{"tools":[{"name":"mcp__echo__echo","input":{"msg":"from another session"}},{"name":"mcp__local__where","input":{}}]}
+{"text":"It is not there."}
+{"tools":[{"name":"mcp__local__where","input":{}},{"name":"read","input":{"path":"here.txt"}}]}
+{"text":"Here."}
 EOF
 out=$(OI_MOCK_SCRIPT="$T/s5m.jsonl" OI_MOCK_RECORD="$T/s5m.rec" timeout 30 python3 "$ROOT/tests/acp_mcp.py" "$OI" "$W" "$ROOT" "$T/s5m.rec" 2>&1)
 check "initialize advertises stdio and http MCP servers" 'grep -q "mcp capability: {.stdio.: {}, .http.: {}}" <<<"$out"' "$out"
 check "mcpServers: stdio and http tools run, credentials redacted" 'grep -q "echo: hi-acp" <<<"$out" && grep -q "stdio env redacted: True" <<<"$out" && grep -q "http header redacted: True" <<<"$out"' "$out"
 check "mcpServers credentials stay out of updates and model context" 'grep -q "secrets leaked: False" <<<"$out"' "$out"
 check "mcpServers reused by a second session and a resume" 'grep -q "second session: True | resume: True" <<<"$out"' "$out"
+check "mcpServers: stdio runs in the session cwd" 'grep -q "stdio runs in the session cwd: True" <<<"$out"' "$out"
+check "mcpServers stay with the session that was given them" 'grep -q "other session sees echo: False" <<<"$out"' "$out"
+check "a session's tools run in its own cwd, not oi's" 'grep -q "tools run in the session cwd: True" <<<"$out"' "$out"
+check "a session uses its own project's mcp.json, run there" 'grep -q "project mcp.json: True" <<<"$out" && grep -q "other session sees another project.s mcp.json: False" <<<"$out"' "$out"
+check "an ACP server no session uses is stopped (replaced, closed)" 'grep -q "echo running: True" <<<"$out" && grep -q "unused server stopped: True" <<<"$out" && grep -q "v1 echo running: True" <<<"$out" && grep -q "v1 close stops it: True" <<<"$out"' "$out"
 check "bad mcpServers rejected with -32602" 'grep -q "rejected: \[-32602, -32602, -32602, -32602, -32602\]" <<<"$out"' "$out"
 check "v1 mcpServers: untyped stdio and http tools run, redacted" 'grep -q "v1 mcp capability: {.http.: True, .sse.: False}" <<<"$out" && grep -q "v1 tools: end_turn True True" <<<"$out" && grep -q "v1 load reuses: True | v1 sse rejected: -32602" <<<"$out" && grep -q "v1 secrets leaked: False" <<<"$out"' "$out"
 

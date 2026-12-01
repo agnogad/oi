@@ -289,7 +289,7 @@ fn fetchPrompt(t: *Turn) void {
     const k = t.k;
     const mp = t.mcp_prompt orelse return t.beginStep();
     const e = k.ext orelse return t.beginStep();
-    if (!e.vtable.mcp_prompt(e.ptr, mp.name, mp.args, .init(t, promptFetched))) {
+    if (!e.vtable.mcp_prompt(e.ptr, mp.name, mp.args, .of(t.scope), .init(t, promptFetched))) {
         k.noticeFor(t.scope, "{s} is not an MCP prompt", .{mp.name});
         return t.beginStep();
     }

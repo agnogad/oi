@@ -345,7 +345,7 @@ pub const Plane = struct {
                 return std.fmt.allocPrint(a, "invalid tool name \"{s}\" (use [A-Za-z0-9_-])", .{name}) catch "invalid tool name";
             }
         }
-        if (dispatch.resolve(p.k, name).kind != .unknown) {
+        if (dispatch.resolve(p.k, name, .{}).kind != .unknown) {
             return std.fmt.allocPrint(a, "tool \"{s}\" is already registered", .{name}) catch "tool is already registered";
         }
         const owner = p.info(h) orelse return "plugin is not loaded";
@@ -508,12 +508,19 @@ pub fn of(k: *Kernel) ?*Plane {
     return self(e.ptr);
 }
 
-fn extResolve(ptr: *anyopaque, name: []const u8) ?dispatch.Resolved {
+/// The MCP supervisor, with `who`'s project mcp.json loaded.
+fn mcpFor(p: *Plane, who: Kernel.SessionRef) *mcp.Supervisor {
+    p.mcp.ensureProject(p.k, who.cwd);
+    return &p.mcp;
+}
+
+fn extResolve(ptr: *anyopaque, name: []const u8, who: Kernel.SessionRef) ?dispatch.Resolved {
     const p = self(ptr);
+    const sup = mcpFor(p, who);
     const eql = std.mem.eql;
     if (eql(u8, name, "tool_search")) return .{ .kind = .meta, .class = .meta, .name = name };
     if (eql(u8, name, "codemode")) return .{ .kind = .meta, .class = .meta, .name = name, .taint = true };
-    if (p.mcp.servers.items.len > 0) {
+    if (sup.anyFor(who)) {
         if (eql(u8, name, "list_mcp_resources")) return .{ .kind = .meta, .class = .meta, .name = name, .taint = true };
         if (eql(u8, name, "read_mcp_resource")) return .{ .kind = .meta, .class = .meta, .name = name, .taint = true, .envelope = true };
     }
@@ -521,7 +528,7 @@ fn extResolve(ptr: *anyopaque, name: []const u8) ?dispatch.Resolved {
         if (eql(u8, t.name, name)) return .{ .kind = .plugin, .class = .plugin, .name = name, .plugin_tool = i, .taint = true };
     }
     if (mcp.splitName(name)) |n| {
-        if (p.mcp.server(n.server) != null) {
+        if (sup.serverFor(n.server, who) != null) {
             return .{ .kind = .mcp, .class = .remote, .name = name, .mcp_server = n.server, .mcp_tool = n.tool, .taint = true, .envelope = true };
         }
     }
@@ -548,12 +555,12 @@ fn extStart(ptr: *anyopaque, dc: dispatch.Ctx, tool: dispatch.Resolved, input: j
             const payload = json.stringify(sa, call) catch "{}";
             p.runtime.invoke(t.owner, t.fn_ref, payload, .init(pt, PluginToolCall.done));
         },
-        .mcp => p.mcp.call(k, tool.mcp_server, tool.mcp_tool, input, cont),
+        .mcp => p.mcp.call(k, tool.mcp_server, .of(dc.scope), tool.mcp_tool, input, cont),
         .meta => {
             if (std.mem.eql(u8, tool.name, "codemode")) return codemode.start(p, dc, input, cont);
             if (std.mem.eql(u8, tool.name, "tool_search")) return Search.start(p, dc, input, cont);
-            if (std.mem.eql(u8, tool.name, "list_mcp_resources")) return ResourceList.start(p, json.str(input, "server"), cont);
-            if (std.mem.eql(u8, tool.name, "read_mcp_resource")) return p.mcp.readResource(k, json.str(input, "server"), json.str(input, "uri"), cont);
+            if (std.mem.eql(u8, tool.name, "list_mcp_resources")) return ResourceList.start(p, json.str(input, "server"), .of(dc.scope), cont);
+            if (std.mem.eql(u8, tool.name, "read_mcp_resource")) return p.mcp.readResource(k, json.str(input, "server"), .of(dc.scope), json.str(input, "uri"), cont);
             k.complete(cont, .failure("unknown meta tool"));
         },
         .core, .agent, .unknown => k.complete(cont, .failure("not an extension tool")),
@@ -651,12 +658,13 @@ fn extExtraPrompt(ptr: *anyopaque, w: *Io.Writer) Io.Writer.Error!void {
 /// front of the cached prefix): plugin tools by name, then activated tools
 /// by name, marked `_deferred` so adapters that support mid-conversation
 /// tool additions can keep tools[] frozen.
-fn extExtraTools(ptr: *anyopaque, a: Allocator, path: []const Store.Event, list: *json.Value) void {
+fn extExtraTools(ptr: *anyopaque, a: Allocator, path: []const Store.Event, who: Kernel.SessionRef, list: *json.Value) void {
     const p = self(ptr);
-    addTools(p, a, path, list) catch {};
+    addTools(p, a, path, who, list) catch {};
 }
 
-fn addTools(p: *Plane, a: Allocator, path: []const Store.Event, list: *json.Value) Allocator.Error!void {
+fn addTools(p: *Plane, a: Allocator, path: []const Store.Event, who: Kernel.SessionRef, list: *json.Value) Allocator.Error!void {
+    const sup = mcpFor(p, who);
     const meta = json.parseOrNull(a, meta_tools_schema) orelse return error.OutOfMemory;
     for (json.items(meta)) |t| try json.push(list, t);
 
@@ -680,9 +688,9 @@ fn addTools(p: *Plane, a: Allocator, path: []const Store.Event, list: *json.Valu
     for (names) |name| {
         var def: json.Value = blk: {
             for (dispatch.deferred_core) |d| if (std.mem.eql(u8, d.name, name)) break :blk json.parseOrNull(a, d.schema) orelse return error.OutOfMemory;
-            if (p.mcp.servers.items.len > 0) for (resource_tools) |d| if (std.mem.eql(u8, d.name, name)) break :blk json.parseOrNull(a, d.schema) orelse return error.OutOfMemory;
+            if (sup.anyFor(who)) for (resource_tools) |d| if (std.mem.eql(u8, d.name, name)) break :blk json.parseOrNull(a, d.schema) orelse return error.OutOfMemory;
             if (p.findTool(name)) |t| if (t.deferred) break :blk try toolJson(a, t.name, t.description, t.schema);
-            if (p.mcp.lookup(p.k, a, name)) |row| break :blk try toolJson(a, name, row.description, row.schema);
+            if (sup.lookup(p.k, a, name, who)) |row| break :blk try toolJson(a, name, row.description, row.schema);
             continue;
         };
         try def.object.put(a, "_deferred", .{ .bool = true });
@@ -758,15 +766,15 @@ pub const resource_tools = [_]struct { name: []const u8, schema: []const u8 }{
 const ResourceList = struct {
     cont: Cont,
 
-    fn start(p: *Plane, server: []const u8, cont: Cont) void {
+    fn start(p: *Plane, server: []const u8, who: Kernel.SessionRef, cont: Cont) void {
         const k = p.k;
-        if (server.len > 0 and p.mcp.server(server) == null) {
+        if (server.len > 0 and mcpFor(p, who).serverFor(server, who) == null) {
             var buf: [256]u8 = undefined;
             return k.complete(cont, .failure(std.fmt.bufPrint(&buf, "unknown MCP server \"{s}\"", .{server}) catch "unknown MCP server"));
         }
         const st = k.gpa.create(ResourceList) catch return k.complete(cont, .failure("out of memory"));
         st.* = .{ .cont = cont };
-        p.mcp.listResources(k, server, .init(st, done));
+        p.mcp.listResources(k, server, who, .init(st, done));
     }
 
     fn done(st: *ResourceList, k: *Kernel, r: Result) void {
@@ -803,6 +811,9 @@ const PromptFetch = struct {
     p: *Plane,
     arena: std.heap.ArenaAllocator,
     server: []const u8,
+    /// The session (whose MCP servers count).
+    sid: []const u8,
+    cwd: []const u8,
     name: []const u8,
     args: []const u8,
     cont: Cont,
@@ -840,7 +851,7 @@ const PromptFetch = struct {
                 return st.end(k, .failure(std.fmt.allocPrint(a, "prompt {s} needs argument \"{s}\"", .{ st.name, json.str(arg, "name") }) catch "missing prompt argument"));
             }
         }
-        st.p.mcp.getPrompt(k, st.server, st.name, args, .init(st, got));
+        st.p.mcp.getPrompt(k, st.server, .{ .sid = st.sid, .cwd = st.cwd }, st.name, args, .init(st, got));
     }
 
     fn got(st: *PromptFetch, k: *Kernel, r: Result) void {
@@ -871,26 +882,28 @@ const PromptFetch = struct {
     }
 };
 
-fn extMcpPrompt(ptr: *anyopaque, name: []const u8, args: []const u8, cont: Cont) bool {
+fn extMcpPrompt(ptr: *anyopaque, name: []const u8, args: []const u8, who: Kernel.SessionRef, cont: Cont) bool {
     const p = self(ptr);
     const k = p.k;
     const n = mcp.splitName(name) orelse return false;
-    if (p.mcp.server(n.server) == null) return false;
+    if (mcpFor(p, who).serverFor(n.server, who) == null) return false;
     const st = k.gpa.create(PromptFetch) catch return false;
-    st.* = .{ .p = p, .arena = .init(k.gpa), .server = "", .name = "", .args = "", .cont = cont };
+    st.* = .{ .p = p, .arena = .init(k.gpa), .server = "", .sid = "", .cwd = "", .name = "", .args = "", .cont = cont };
     const a = st.arena.allocator();
     st.server = a.dupe(u8, n.server) catch "";
+    st.sid = a.dupe(u8, who.sid) catch "";
+    st.cwd = a.dupe(u8, who.cwd) catch "";
     st.name = a.dupe(u8, n.tool) catch "";
     st.args = a.dupe(u8, args) catch "";
-    p.mcp.listPrompts(k, .init(st, PromptFetch.listed));
+    p.mcp.listPrompts(k, who, .init(st, PromptFetch.listed));
     return true;
 }
 
 /// MCP prompts as slash commands, for client menus.
-fn extListCommands(ptr: *anyopaque, cont: Cont) void {
+fn extListCommands(ptr: *anyopaque, who: Kernel.SessionRef, cont: Cont) void {
     const p = self(ptr);
     const k = p.k;
-    if (p.mcp.servers.items.len == 0) return k.complete(cont, .success("{\"commands\":[]}"));
+    if (!mcpFor(p, who).anyFor(who)) return k.complete(cont, .success("{\"commands\":[]}"));
     const Relay = struct {
         cont: Cont,
         fn done(rl: *@This(), kk: *Kernel, r: Result) void {
@@ -915,7 +928,7 @@ fn extListCommands(ptr: *anyopaque, cont: Cont) void {
     };
     const rl = k.gpa.create(Relay) catch return k.complete(cont, .success("{\"commands\":[]}"));
     rl.* = .{ .cont = cont };
-    p.mcp.listPrompts(k, .init(rl, Relay.done));
+    p.mcp.listPrompts(k, who, .init(rl, Relay.done));
 }
 
 // ---- tool_search ----------------------------------------------------------------
@@ -928,6 +941,9 @@ const Search = struct {
     p: *Plane,
     arena: std.heap.ArenaAllocator,
     sid: []const u8,
+    /// The root session and its cwd (whose MCP servers count).
+    root: []const u8 = "",
+    cwd: []const u8 = "",
     query: []const u8,
     limit: usize,
     cont: Cont,
@@ -942,15 +958,23 @@ const Search = struct {
         }
     };
 
+    fn who(st: *const Search) Kernel.SessionRef {
+        return .{ .sid = st.root, .cwd = st.cwd };
+    }
+
     fn start(p: *Plane, dc: dispatch.Ctx, input: json.Value, cont: Cont) void {
         const k = p.k;
         const st = k.gpa.create(Search) catch return k.complete(cont, .failure("out of memory"));
         st.* = .{ .p = p, .arena = .init(k.gpa), .sid = "", .query = "", .limit = 8, .cont = cont };
         const a = st.arena.allocator();
         st.sid = a.dupe(u8, dc.scope.sid) catch "";
+        const ref: Kernel.SessionRef = .of(dc.scope);
+        st.root = a.dupe(u8, ref.sid) catch "";
+        st.cwd = a.dupe(u8, ref.cwd) catch "";
+        _ = mcpFor(p, ref);
         st.query = std.ascii.allocLowerString(a, json.str(input, "query")) catch "";
         st.limit = @intCast(std.math.clamp(json.intOr(input, "limit", 8), 1, 25));
-        p.mcp.ensureCatalogs(k, .init(st, run));
+        p.mcp.ensureCatalogs(k, st.who(), .init(st, run));
     }
 
     fn score(a: Allocator, terms: []const []const u8, name: []const u8, desc: []const u8) usize {
@@ -987,7 +1011,7 @@ const Search = struct {
             const sc = score(a, terms.items, d.name, desc);
             if (sc > 0 or terms.items.len == 0) try hits.append(a, .{ .name = d.name, .description = desc, .score = sc });
         }
-        if (p.mcp.servers.items.len > 0) for (resource_tools) |d| {
+        if (p.mcp.anyFor(st.who())) for (resource_tools) |d| {
             const def = json.parseOrNull(a, d.schema) orelse continue;
             const desc = json.str(def, "description");
             const sc = score(a, terms.items, d.name, desc);
@@ -998,7 +1022,7 @@ const Search = struct {
             const sc = score(a, terms.items, t.name, t.description);
             if (sc > 0 or terms.items.len == 0) try hits.append(a, .{ .name = t.name, .description = t.description, .score = sc });
         }
-        for (p.mcp.allRows(k, a)) |row| {
+        for (p.mcp.allRows(k, a, st.who())) |row| {
             const full = try std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ row.server, row.name });
             const sc = score(a, terms.items, full, row.description);
             if (sc > 0 or terms.items.len == 0) try hits.append(a, .{ .name = full, .description = row.description, .score = sc });
@@ -1174,7 +1198,7 @@ test "plugin unload is total" {
     try testing.expectEqual(@as(usize, 2), p.tools.items.len);
     try testing.expectEqual(@as(usize, 1), p.hooks.items.len);
     try testing.expectEqual(@as(usize, 1), p.prompts.items.len);
-    try testing.expectEqual(dispatch.Kind.plugin, dispatch.resolve(k, "t1").kind);
+    try testing.expectEqual(dispatch.Kind.plugin, dispatch.resolve(k, "t1", .{}).kind);
     try testing.expect(p.runtime.memUsed(p.infos.items[0].handle).used > 200_000);
 
     p.unload(p.infos.items[0].handle);
@@ -1182,7 +1206,7 @@ test "plugin unload is total" {
     try testing.expectEqual(@as(usize, 0), p.hooks.items.len);
     try testing.expectEqual(@as(usize, 0), p.prompts.items.len);
     try testing.expectEqual(@as(usize, 0), p.infos.items.len);
-    try testing.expectEqual(dispatch.Kind.unknown, dispatch.resolve(k, "t1").kind);
+    try testing.expectEqual(dispatch.Kind.unknown, dispatch.resolve(k, "t1", .{}).kind);
     // every byte charged to the isolate came back
     try testing.expectEqual(@as(usize, 0), p.last_leak);
 }
@@ -1217,11 +1241,11 @@ test "hot reload swaps registrations" {
     k.cfg.no_plugins = false;
     var diag: Kernel.Diagnostic = .{};
     try start(k, &diag);
-    try testing.expectEqual(dispatch.Kind.plugin, dispatch.resolve(k, "v1").kind);
+    try testing.expectEqual(dispatch.Kind.plugin, dispatch.resolve(k, "v1", .{}).kind);
     try t.tmp.dir.writeFile(io, .{ .sub_path = ".oi/plugins/a.js", .data = "oi.registerTool({name: \"v2\"}, () => 2)" });
     try reload(k, "", &diag);
-    try testing.expectEqual(dispatch.Kind.unknown, dispatch.resolve(k, "v1").kind);
-    try testing.expectEqual(dispatch.Kind.plugin, dispatch.resolve(k, "v2").kind);
+    try testing.expectEqual(dispatch.Kind.unknown, dispatch.resolve(k, "v1", .{}).kind);
+    try testing.expectEqual(dispatch.Kind.plugin, dispatch.resolve(k, "v2", .{}).kind);
 }
 
 test "hooks: before_tool denies, before_model transforms" {
@@ -1417,7 +1441,7 @@ test "tool_search activates deferred tools on the path; tool order is stable" {
     defer scope.release();
 
     var tools0 = json.emptyArray(a);
-    k.ext.?.vtable.extra_tools(k.ext.?.ptr, a, try k.store.headPath(a, sid), &tools0);
+    k.ext.?.vtable.extra_tools(k.ext.?.ptr, a, try k.store.headPath(a, sid), .{ .sid = sid, .cwd = k.cfg.cwd }, &tools0);
     var names: std.ArrayList(u8) = .empty;
     for (json.items(tools0)) |x| try names.print(a, "{s},", .{json.str(x, "name")});
     try testing.expectEqualStrings("tool_search,codemode,alpha,zeta,", names.items);
@@ -1428,7 +1452,7 @@ test "tool_search activates deferred tools on the path; tool order is stable" {
     try testing.expect(std.mem.find(u8, got.text(), "word_count") != null);
 
     var tools1 = json.emptyArray(a);
-    k.ext.?.vtable.extra_tools(k.ext.?.ptr, a, try k.store.headPath(a, sid), &tools1);
+    k.ext.?.vtable.extra_tools(k.ext.?.ptr, a, try k.store.headPath(a, sid), .{ .sid = sid, .cwd = k.cfg.cwd }, &tools1);
     const last = json.items(tools1)[json.items(tools1).len - 1];
     try testing.expectEqualStrings("word_count", json.str(last, "name"));
     try testing.expect(json.boolean(last, "_deferred"));
@@ -1498,7 +1522,7 @@ test "plugin settings: options, disabled plugins, and the tool caller" {
     try config.applyJson(&k.cfg, ka, try json.parse(ka, "{\"plugins\":{\"greeter\":{\"options\":{\"greeting\":\"hello\"}},\"off\":{\"enabled\":false}}}"), &diag);
     k.cfg.no_plugins = false;
     try start(k, &diag);
-    try testing.expectEqual(dispatch.Kind.unknown, dispatch.resolve(k, "off_tool").kind);
+    try testing.expectEqual(dispatch.Kind.unknown, dispatch.resolve(k, "off_tool", .{}).kind);
     try testing.expectEqual(@as(usize, 1), of(k).?.infos.items.len);
 
     var buf: [1024]u8 = undefined;

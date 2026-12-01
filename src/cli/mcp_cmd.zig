@@ -75,13 +75,13 @@ pub fn run(k: *Kernel, arena: Allocator, rest: []const []const u8) u8 {
     var wait: Wait = .{ .a = arena };
     if (eql(u8, sub, "resources")) {
         if (args.len > 1) return bad();
-        sup.listResources(k, if (args.len == 1) args[0] else "", .init(&wait, Wait.done));
+        sup.listResources(k, if (args.len == 1) args[0] else "", .{ .cwd = k.cfg.cwd }, .init(&wait, Wait.done));
     } else if (eql(u8, sub, "read")) {
         if (args.len != 2) return bad();
-        sup.readResource(k, args[0], args[1], .init(&wait, Wait.done));
+        sup.readResource(k, args[0], .{ .cwd = k.cfg.cwd }, args[1], .init(&wait, Wait.done));
     } else if (eql(u8, sub, "prompts")) {
         if (args.len != 0) return bad();
-        sup.listPrompts(k, .init(&wait, Wait.done));
+        sup.listPrompts(k, .{ .cwd = k.cfg.cwd }, .init(&wait, Wait.done));
     } else if (eql(u8, sub, "prompt")) {
         if (args.len < 2) return bad();
         var obj = json.emptyObject();
@@ -89,7 +89,7 @@ pub fn run(k: *Kernel, arena: Allocator, rest: []const []const u8) u8 {
             const eq = std.mem.findScalar(u8, kv, '=') orelse return bad();
             json.put(arena, &obj, kv[0..eq], .{ .string = kv[eq + 1 ..] }) catch return 1;
         }
-        sup.getPrompt(k, args[0], args[1], obj, .init(&wait, Wait.done));
+        sup.getPrompt(k, args[0], .{ .cwd = k.cfg.cwd }, args[1], obj, .init(&wait, Wait.done));
     } else {
         std.debug.print("oi mcp: unknown subcommand \"{s}\"\n{s}", .{ sub, usage });
         return 2;

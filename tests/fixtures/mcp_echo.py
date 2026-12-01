@@ -6,6 +6,7 @@ TOOLS = [
     {"name": "echo", "description": "Echo a message back", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]}},
     {"name": "whoami", "description": "Report the API token the server was given (redaction test)", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "write_home", "description": "Try to write outside the workspace (sandbox test)", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "where", "description": "Report the directory the server runs in", "inputSchema": {"type": "object", "properties": {}}},
 ]
 
 def reply(i, result=None, error=None):
@@ -27,6 +28,8 @@ for line in sys.stdin:
             reply(i, {"content": [{"type": "text", "text": "echo: " + args.get("msg", "")}]})
         elif name == "whoami":
             reply(i, {"content": [{"type": "text", "text": "token is " + os.environ.get("ECHO_API_TOKEN", "<unset>")}]})
+        elif name == "where":
+            reply(i, {"content": [{"type": "text", "text": "cwd is " + os.getcwd()}]})
         elif name == "write_home":
             try:
                 open(os.path.expanduser("~/oi-mcp-escape.txt"), "w").write("x")

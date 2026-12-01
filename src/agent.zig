@@ -664,7 +664,7 @@ pub fn activeTools(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) All
     try json.push(&list, json.parse(a, search.glob_schema) catch return error.OutOfMemory);
     if (subagent.offered(k, ps)) try json.push(&list, try subagent.toolSchema(k, a));
     if (k.ext) |e| {
-        e.vtable.extra_tools(e.ptr, a, path, &list);
+        e.vtable.extra_tools(e.ptr, a, path, .of(s), &list);
     } else for (dispatch.deferred_core) |d| try json.push(&list, json.parse(a, d.schema) catch return error.OutOfMemory);
     if (ps != s or s.isRoot()) return list;
     var out = json.emptyArray(a);

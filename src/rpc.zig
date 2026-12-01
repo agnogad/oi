@@ -31,8 +31,9 @@
 //! and its other updates are not sent.
 //!
 //! MCP servers in session/new, session/resume and (v1) session/load
-//! (`mcpServers`, stdio and http) join the plane's MCP pool for the rest of the process, beside the
-//! mcp.json servers, so every session on the connection can use them.
+//! (`mcpServers`, stdio and http) belong to that session and its
+//! sub-agents, beside the mcp.json servers; stdio ones run in the session's
+//! cwd. A resume or load with a list replaces the session's servers.
 //!
 //! Methods: initialize, session/new, session/list, session/resume,
 //! session/close, session/prompt, session/cancel, session/set_config_option,
@@ -394,8 +395,10 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
         .@"session/new" => {
             const cwd = json.strOr(params, "cwd", k.cfg.cwd);
             if (!std.fs.path.isAbsolute(cwd)) return q.fail(Code.invalid_params, "cwd must be an absolute path");
-            if (try addMcpServers(r, a, params)) |msg| return q.fail(Code.invalid_params, msg);
+            // checked before the session exists, added once it does
+            if (try checkMcpServers(r, a, params)) |msg| return q.fail(Code.invalid_params, msg);
             const sid = k.store.createSession(a, cwd, .{}) catch return q.fail(Code.internal, k.store.errmsg());
+            if (try addMcpServers(r, a, params, sid, cwd)) |msg| return q.fail(Code.invalid_params, msg);
             const s = try activate(r, sid, cwd, k.model);
             if (r.v1()) {
                 q.reply("{{\"sessionId\":{f},\"configOptions\":{s},\"modes\":{s}}}", .{ json.fmtString(sid), try configOptions(r, a, s), try modes(r, a) });
@@ -458,6 +461,7 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                 // background sub-agents stop with the session
                 for (k.agents.children.items) |c| if (std.mem.eql(u8, c.parent_sid, sid)) c.scope.cancel.set();
                 deactivate(r, sid);
+                if (plane.of(k)) |p| p.mcp.closeSession(k, sid);
             }
             q.reply("{{}}", .{});
         },
@@ -586,7 +590,7 @@ fn openSession(r: *Rpc, a: Allocator, q: Request, params: json.Value) Allocator.
         q.fail(Code.invalid_params, "a sub-agent session cannot be resumed");
         return null;
     }
-    if (try addMcpServers(r, a, params)) |msg| {
+    if (try addMcpServers(r, a, params, info.id, json.strOr(params, "cwd", info.cwd))) |msg| {
         q.fail(Code.invalid_params, msg);
         return null;
     }
@@ -604,17 +608,38 @@ fn notFound(q: Request, sid: []const u8) void {
     q.failData(Code.resource_not_found, "unknown or inactive session", "{{\"sessionId\":{f}}}", .{json.fmtString(sid)});
 }
 
-/// Adds the request's `mcpServers` (session/new, session/resume, v1
-/// session/load) to the MCP pool. Returns why they were rejected (invalid
-/// params).
-fn addMcpServers(r: *Rpc, a: Allocator, params: json.Value) Allocator.Error!?[]const u8 {
+/// Sets session `sid`'s MCP servers from the request's `mcpServers`
+/// (session/new, session/resume, v1 session/load): a list replaces the
+/// ones it had; no list keeps them. Its stdio servers run in `cwd`. Returns
+/// why they were rejected (invalid params).
+fn addMcpServers(r: *Rpc, a: Allocator, params: json.Value, sid: []const u8, cwd: []const u8) Allocator.Error!?[]const u8 {
+    const list = (try mcpList(params)) orelse return null;
+    const items = switch (list) {
+        .ok => |x| x,
+        .bad => |msg| return msg,
+    };
+    const p = plane.of(r.k) orelse return if (items.len == 0) null else "MCP servers are not available";
+    // v1 stdio servers carry no `type`
+    return p.mcp.addAcpServers(r.k, a, items, .{ .sid = sid, .cwd = cwd, .untyped = if (r.v1()) "stdio" else "" });
+}
+
+/// session/new: checks `mcpServers` before the session is created.
+fn checkMcpServers(r: *Rpc, a: Allocator, params: json.Value) Allocator.Error!?[]const u8 {
+    const list = (try mcpList(params)) orelse return null;
+    const items = switch (list) {
+        .ok => |x| x,
+        .bad => |msg| return msg,
+    };
+    if (items.len == 0) return null;
+    const p = plane.of(r.k) orelse return "MCP servers are not available";
+    return p.mcp.checkAcpServers(r.k, a, items, json.strOr(params, "cwd", r.k.cfg.cwd), if (r.v1()) "stdio" else "");
+}
+
+fn mcpList(params: json.Value) Allocator.Error!?union(enum) { ok: []const json.Value, bad: []const u8 } {
     const list = json.get(params, "mcpServers") orelse return null;
     if (list == .null) return null;
-    if (list != .array) return "mcpServers must be an array";
-    if (list.array.items.len == 0) return null;
-    const p = plane.of(r.k) orelse return "MCP servers are not available";
-    // v1 stdio servers carry no `type`
-    return p.mcp.addAcpServers(r.k, a, list.array.items, if (r.v1()) "stdio" else "");
+    if (list != .array) return .{ .bad = "mcpServers must be an array" };
+    return .{ .ok = list.array.items };
 }
 
 fn activate(r: *Rpc, sid: []const u8, cwd: []const u8, model: catalog.Model) Allocator.Error!*Sess {
@@ -879,7 +904,8 @@ fn announceCommands(r: *Rpc, sid: []const u8) void {
         k.gpa.destroy(an);
         return;
     } };
-    e.vtable.list_commands(e.ptr, .init(an, Ann.done));
+    const cwd = if (r.sessions.get(sid)) |s| s.cwd else k.cfg.cwd;
+    e.vtable.list_commands(e.ptr, .{ .sid = sid, .cwd = cwd }, .init(an, Ann.done));
 }
 
 // ---- state, usage, config ---------------------------------------------------------
