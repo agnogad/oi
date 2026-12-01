@@ -740,6 +740,18 @@ EOF
 SCRIPT=sa3; out=$(run "$W" --yolo -p "background please" 2>&1)
 check "background agent: the call returns at once, the report wakes the session" 'grep -q "Started background agent" "$T/sa3.rec" && grep -q "The background agent reported 42." <<<"$out" && sq "select payload from events where kind='"'"'agent_report'"'"'" | grep -q "bg report: 42"' "$out"
 
+# the report lands while the parent's last model call is in flight: it is
+# still delivered when that turn ends (it used to wait for the next prompt,
+# and -p never exited)
+mock sa3b <<'EOF'
+{"tool":"agent","input":{"description":"count in background","task":"Count things.","background":true}}
+{"text":"Started it.","delay_ms":800}
+{"agent":"general","text":"bg report: 7"}
+{"text":"The background agent reported 7."}
+EOF
+SCRIPT=sa3b; out=$(cd "$W" && OI_MOCK_SCRIPT="$T/sa3b.jsonl" OI_MOCK_RECORD="$T/sa3b.rec" timeout 15 "$OI" --yolo -p "background please" 2>&1); rc=$?
+check "background agent: a report that arrives during the last model call still wakes the session" '[ $rc = 0 ] && grep -q "The background agent reported 7." <<<"$out"' "rc=$rc $out"
+
 mock sa4 <<'EOF'
 {"tool":"agent","input":{"task":"Nest."}}
 {"agent":"general","tool":"agent","input":{"task":"Deeper."}}
