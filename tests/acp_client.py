@@ -36,8 +36,8 @@ def idle(sid):
 
 r = call("session/new", {"cwd": cwd})
 print("before initialize:", r["error"]["code"])
-r = call("initialize", {"protocolVersion": 1, "info": {"name": "t", "version": "0"}})
-print("v1 initialize:", r["error"]["code"], r["error"]["data"])
+r = call("initialize", {"protocolVersion": 0, "info": {"name": "t", "version": "0"}})
+print("v0 initialize:", r["error"]["code"], r["error"]["data"])
 r = call("initialize", {"protocolVersion": 2, "info": {"name": "t", "version": "0"}, "capabilities": {}})
 print("initialize:", r["result"]["protocolVersion"], r["result"]["info"]["name"], "session" in r["result"]["capabilities"])
 r = call("session/new", {"cwd": cwd})

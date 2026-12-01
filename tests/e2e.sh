@@ -535,7 +535,7 @@ mock s5 <<'EOF'
 {"text":"The explorer says acp.txt contains from acp."}
 EOF
 out=$(OI_MOCK_SCRIPT="$T/s5.jsonl" timeout 30 python3 "$ROOT/tests/acp_client.py" "$OI" "$W" 2>&1)
-check "v2 negotiation (v1 refused with -32022)" 'grep -q "before initialize: -32600" <<<"$out" && grep -q "v1 initialize: -32022 {.requested.: 1, .supported.: \[2\]}" <<<"$out" && grep -q "initialize: 2 oi True" <<<"$out"' "$out"
+check "v2 negotiation (v0 refused with -32022)" 'grep -q "before initialize: -32600" <<<"$out" && grep -q "v0 initialize: -32022 {.requested.: 0, .supported.: \[1, 2\]}" <<<"$out" && grep -q "initialize: 2 oi True" <<<"$out"' "$out"
 check "prompt -> messageId, running -> idle" 'grep -q "messageId: True | states: \[.running., .requires_action., .running., .idle.\] | stop: end_turn" <<<"$out" && grep -q "user_message: True" <<<"$out"' "$out"
 check "session/request_permission round-trip" 'grep -q "permission asked: write acp.txt | subject: tool_call" <<<"$out" && [ -f "$W/acp.txt" ]'
 check "tool_call_update lifecycle" "grep -q \"tool statuses: \\['in_progress', 'completed'\\]\" <<<\"\$out\""
@@ -546,6 +546,37 @@ check "sub-agent is a child session (announced first, linked)" 'grep -q "subagen
 check "a child session refuses prompts" 'grep -q "prompt to child: -32602" <<<"$out"'
 check "resume with replay, unknown session -32002" 'grep -q "replayed: \[.user_message., .agent_message., .tool_call_update.\] complete: True" <<<"$out" && grep -q "resume unknown: -32002" <<<"$out" && grep -q "list: True" <<<"$out"' "$out"
 check "config options switch and validate" 'grep -q "set model: openai/gpt-6.2-sol" <<<"$out" && grep -q "set model bad: -32602" <<<"$out" && grep -q "unknown method error: -32601" <<<"$out"' "$out"
+
+section "M3 · ACP v1 over stdio"
+W="$T/w4v1"; mkdir -p "$W"
+# the slow step carries a tool call: the cancel is seen before it runs
+mock s5v1 <<'EOF'
+{"text":"Writing it.","tool":"write","input":{"path":"acp.txt","content":"from acp\n"}}
+{"agent":"title","text":"**Title:** \"Write acp.txt.\"\n"}
+{"text":"Done."}
+{"tool":"agent","input":{"description":"read the file","task":"Read acp.txt and report its content.","type":"explore"}}
+{"agent":"explore","tool":"read","input":{"path":"acp.txt"}}
+{"agent":"explore","text":"acp.txt contains: from acp"}
+{"text":"The explorer says acp.txt contains from acp."}
+{"text":"Reading slowly.","tool":"read","input":{"path":"acp.txt"},"delay_ms":5000}
+{"text":"never"}
+EOF
+mock s5v1b <<'EOF'
+{"tool":"agent","input":{"description":"read the file","task":"Read acp.txt and report its content.","type":"explore"}}
+{"agent":"explore","tool":"read","input":{"path":"acp.txt"}}
+{"agent":"explore","text":"acp.txt contains: from acp"}
+{"text":"The explorer says acp.txt contains from acp."}
+EOF
+out=$(OI_MOCK_SCRIPT="$T/s5v1.jsonl" timeout 30 python3 "$ROOT/tests/acp_v1_client.py" "$OI" "$W" "$T/s5v1b.jsonl" 2>&1)
+check "v1 negotiation (capabilities, authenticate)" 'grep -q "v0 initialize: -32022" <<<"$out" && grep -q "initialize: 1 oi True True \[.close., .list., .resume.\] \[\]" <<<"$out" && grep -q "authenticate: {}" <<<"$out"' "$out"
+check "v1 session/new: config options by id, modes, commands update" 'grep -q "config options: \[.model., .mode., .effort., .fast.\] | mode: " <<<"$out" && grep -q "commands update: True" <<<"$out"' "$out"
+check "v1 prompt answers its stop reason, no v2-only updates" 'grep -q "stopReason: end_turn" <<<"$out" && grep -q "updates: \[.agent_message_chunk., .config_option_update., .session_info_update., .tool_call., .tool_call_update., .usage_update.\]" <<<"$out" && grep -q "no state_update: True" <<<"$out"' "$out"
+check "v1 permission names a pending tool_call" 'grep -q "tool lifecycle: \[(.tool_call., .pending.), (.tool_call_update., .in_progress.), (.tool_call_update., .completed.)\]" <<<"$out" && grep -q "permission names an announced call: True | title: write acp.txt" <<<"$out" && [ -f "$W/acp.txt" ]' "$out"
+check "v1 without subagents: the child stays out of view" 'grep -q "only the parent session: True | no subagent_update: True" <<<"$out" && grep -q "no session content: True" <<<"$out"' "$out"
+check "v1 session/load replays chunks, then answers" 'grep -q "load replayed: \[.user_message_chunk., .agent_message_chunk., .tool_call., .tool_call_update.\] | result: \[.configOptions., .modes.\]" <<<"$out" && grep -q "replay chunk content is a block: True" <<<"$out" && grep -q "load unknown: -32002" <<<"$out" && grep -q "resume: \[.configOptions., .modes.\]" <<<"$out"' "$out"
+check "v1 modes and config options stay in step" 'grep -q "set_mode: {} \[.read-only.\]" <<<"$out" && grep -q "set_mode bad: -32602" <<<"$out" && grep -q "mode via config option: \[.ask.\] \[.ask.\]" <<<"$out" && grep -q "set model: openai/gpt-6.2-sol" <<<"$out"' "$out"
+check "v1 session/cancel answers the prompt with cancelled" 'grep -q "cancelled: cancelled" <<<"$out" && grep -q "unknown method error: -32601" <<<"$out"' "$out"
+check "v1 with subagents: child announced first and linked" 'grep -q "v1 subagents: announced first: True | child updates: \[.agent_message_chunk., .session_message., .tool_call., .tool_call_update.\]" <<<"$out" && grep -q "v1 subagents: linked: True" <<<"$out"' "$out"
 
 section "M3 · HTTP daemon (OpenAPI + SSE)"
 W="$T/w5"; mkdir -p "$W"

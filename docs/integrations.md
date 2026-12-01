@@ -4,7 +4,7 @@ oi can be driven by other programs in three ways, and from a browser with the we
 
 ## ACP (`oi rpc`)
 
-`oi rpc` speaks [ACP v2](https://agentclientprotocol.com/protocol/v2/overview) (schema `v2.0.0-beta.4`) over stdio, for editors and other clients. v1 clients are refused.
+`oi rpc` speaks [ACP](https://agentclientprotocol.com) over stdio, for editors and other clients: v2 (schema `v2.0.0-beta.4`) and v1 (schema `v1.22`). `initialize` picks the version the client asks for.
 
 - **Methods:** `initialize`, `session/new`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option` (`model`, `mode`, `effort`, and `fast` on models that have it) and `$/cancel_request`.
 - **Extensions:** `_oi/tree`, `_oi/rewind`, `_oi/models`, `_oi/checkpoint/export` and `_oi/checkpoint/import`.
@@ -12,6 +12,18 @@ oi can be driven by other programs in three ways, and from a browser with the we
 - **Approvals** arrive as `session/request_permission`, with the diff for file changes.
 - **Sub-agents** are ACP child sessions, announced with `subagent_update`. A child only accepts `session/cancel`.
 - **Titles** arrive as `session_info_update`: the first line of the first message right away, then a short title written by a small model (see `titles` in [Configuration](configuration.md)).
+
+### v1
+
+v1 clients get the same sessions, tools and approvals, in v1's shape:
+
+- **Methods:** `initialize`, `authenticate` (no methods are advertised, so it does nothing), `session/new`, `session/load`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, `session/set_mode`, `session/set_config_option` and the `_oi/*` extensions.
+- **Prompts** answer `{stopReason}` when the turn ends; a failed turn is a JSON-RPC error and a cancelled one answers `cancelled`. There is no `state_update`.
+- **History:** `session/load` replays the current branch as chunks and tool calls before it answers; `session/resume` does not replay.
+- **Modes:** the permission modes (`ask`, `auto`, `yolo`, `read-only`) are also session `modes`, kept in step with the `mode` config option.
+- **Approvals:** the tool call is sent as `pending` first, then `session/request_permission` refers to it.
+- **Sub-agents** appear as child sessions only when the client advertises `subagents`. Otherwise their approvals are asked on the root session and their other updates are not sent; the parent's `agent` tool call carries the report. Notices are sent only when the client advertises `session.notices`.
+- **MCP servers** listed in `session/new` or `session/load` are ignored; configure them in oi (see [MCP](mcp.md)).
 
 ## HTTP (`oi serve`)
 
