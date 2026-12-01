@@ -941,6 +941,15 @@ fn appendReports(k: *Kernel, sid: []const u8) usize {
     return n;
 }
 
+/// A turn in `sid` ended: deliver background reports that arrived while it
+/// was running but after its last step began (they would otherwise wait for
+/// the next prompt).
+pub fn deliverWaiting(k: *Kernel, sid: []const u8) void {
+    for (k.agents.children.items) |c| {
+        if (c.background and c.state == .done and c.report_event.len > 0 and std.mem.eql(u8, c.parent_sid, sid)) return deliver(k, sid);
+    }
+}
+
 /// A background child finished: hand its report to the parent session now
 /// if the parent is running (at its next step), or start a turn there.
 fn deliver(k: *Kernel, parent_sid: []const u8) void {

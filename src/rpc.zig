@@ -920,7 +920,9 @@ fn sendState(r: *Rpc, a: Allocator, sid: []const u8, state: []const u8, stop: []
     b.appendSlice(a, ",\"background\":[") catch {};
     var n: usize = 0;
     for (r.k.agents.childrenOf(a, sid)) |c| {
-        if (!c.background or c.state == .done) continue;
+        // a finished agent whose report is not delivered yet still counts:
+        // its report starts another turn
+        if (!c.background or (c.state == .done and c.report_event.len == 0)) continue;
         b.print(a, "{s}{{\"type\":\"subagent\",\"sessionId\":{f}}}", .{ if (n > 0) "," else "", json.fmtString(c.id) }) catch {};
         n += 1;
     }

@@ -826,10 +826,21 @@ fn finish(t: *Turn, stop_reason: []const u8, err: []const u8) void {
         hooks.notify(k, s, "turn_end", r.stop_reason);
     }
     const cont = t.on_done;
+    // a background agent that finished during this turn's last model call
+    // found the session busy and left its report waiting: deliver it once
+    // the turn is over (copied: the scope and the turn may be gone by then)
+    var sid_buf: [128]u8 = undefined;
+    const sid: []const u8 = if (s.sid.len <= sid_buf.len) blk: {
+        @memcpy(sid_buf[0..s.sid.len], s.sid);
+        break :blk sid_buf[0..s.sid.len];
+    } else "";
     // release before the continuation: it may destroy the turn
     s.release();
     t.scope = undefined;
     cont.run(k, .success(""));
+    // after the continuation, so its idle state comes first and a prompt
+    // it starts (held ones) picks the reports up at its first step instead
+    if (sid.len > 0 and !k.cancelled()) subagent.deliverWaiting(k, sid);
 }
 
 const Slot = struct {
