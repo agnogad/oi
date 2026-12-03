@@ -1550,9 +1550,9 @@ pub const Ui = struct {
         } else if (res.err.len > 0) {
             ui.report.setOutcome(ui.gpa, .@"error", res.err);
         } else if (!ui.turn_error) ui.report.setOutcome(ui.gpa, .done, "");
-        const secs = @as(f64, @floatFromInt(ui.now() - ui.started)) / 1000;
+        var db: [32]u8 = undefined;
         var ub: [160]u8 = undefined;
-        ui.addText(ui.fmt(dim ++ "{s} · {d} step{s} · {d:.1}s{s}" ++ reset, .{ k.cfg.model, res.steps, if (res.steps == 1) "" else "s", secs, usageSuffix(&ub, res) }), !cancelled);
+        ui.addText(ui.fmt(dim ++ "{s} · {d} step{s} · {s}{s}" ++ reset, .{ k.cfg.model, res.steps, if (res.steps == 1) "" else "s", formatDuration(&db, ui.now() - ui.started, true), usageSuffix(&ub, res) }), !cancelled);
     }
 
     fn suspendUi(ui: *Ui) void {
@@ -1711,8 +1711,8 @@ pub const Ui = struct {
         const border: Style = if (ui.busy) .{ .fg = scr.border } else .{ .fg = scr.cyan };
         var opts: Buf.BoxOptions = .{};
         if (ui.busy) {
-            const secs = @as(f64, @floatFromInt(ui.now() - ui.started)) / 1000;
-            opts.title = ui.fmt("{s} working {d:.0}s", .{ ui.spinner(), secs });
+            var db: [32]u8 = undefined;
+            opts.title = ui.fmt("{s} working {s}", .{ ui.spinner(), formatDuration(&db, ui.now() - ui.started, false) });
             opts.title_st = .{ .fg = scr.yellow };
         }
         if (ui.queue.items.len > 0) opts.foot = ui.fmt("{d} queued", .{ui.queue.items.len});
@@ -2179,6 +2179,33 @@ pub const Ui = struct {
     }
 };
 
+/// Human-readable elapsed duration: "0s", "45s", "1m5s", "1h2m3s", "1d2h".
+/// When `tenths` is true, sub-minute durations keep one decimal place ("12.3s").
+pub fn formatDuration(buf: []u8, ms_in: i64, tenths: bool) []const u8 {
+    const ms: u64 = @intCast(@max(ms_in, 0));
+    if (tenths) {
+        const t = (ms + 50) / 100;
+        if (t < 600) return std.fmt.bufPrint(buf, "{d}.{d}s", .{ t / 10, t % 10 }) catch "?";
+        return formatWholeSeconds(buf, t / 10);
+    }
+    return formatWholeSeconds(buf, ms / 1000);
+}
+
+fn formatWholeSeconds(buf: []u8, secs: u64) []const u8 {
+    const d = secs / 86400;
+    const h = secs % 86400 / 3600;
+    const m = secs % 3600 / 60;
+    const s = secs % 60;
+    return (if (d > 0)
+        std.fmt.bufPrint(buf, "{d}d{d}h", .{ d, h })
+    else if (h > 0)
+        std.fmt.bufPrint(buf, "{d}h{d}m{d}s", .{ h, m, s })
+    else if (m > 0)
+        std.fmt.bufPrint(buf, "{d}m{d}s", .{ m, s })
+    else
+        std.fmt.bufPrint(buf, "{d}s", .{s})) catch "?";
+}
+
 /// " · 4.0k in / 49 out · 40% cached · $0.0087"
 pub fn usageSuffix(buf: []u8, r: oi.agent.TurnResult) []const u8 {
     if (r.tokens_in == 0 and r.tokens_out == 0) return "";
@@ -2362,4 +2389,25 @@ test "draft layout" {
     const wrapped = layoutDraft(arena.allocator(), &d, 6, 2);
     try std.testing.expectEqual(@as(usize, 4), wrapped.rows.len);
     try std.testing.expectEqual(@as(usize, 3), wrapped.crow);
+}
+
+test formatDuration {
+    var b: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0s", formatDuration(&b, -500, false));
+    try std.testing.expectEqualStrings("0s", formatDuration(&b, 999, false));
+    try std.testing.expectEqualStrings("1s", formatDuration(&b, 1000, false));
+    try std.testing.expectEqualStrings("59s", formatDuration(&b, 59_999, false));
+    try std.testing.expectEqualStrings("1m0s", formatDuration(&b, 60_000, false));
+    try std.testing.expectEqualStrings("2m5s", formatDuration(&b, 125_400, false));
+    try std.testing.expectEqualStrings("59m59s", formatDuration(&b, 3_599_000, false));
+    try std.testing.expectEqualStrings("1h0m0s", formatDuration(&b, 3_600_000, false));
+    try std.testing.expectEqualStrings("1h2m3s", formatDuration(&b, 3_723_000, false));
+    try std.testing.expectEqualStrings("1d2h", formatDuration(&b, 93_600_000, false));
+
+    try std.testing.expectEqualStrings("0.0s", formatDuration(&b, 0, true));
+    try std.testing.expectEqualStrings("1.2s", formatDuration(&b, 1_240, true));
+    try std.testing.expectEqualStrings("59.9s", formatDuration(&b, 59_940, true));
+    try std.testing.expectEqualStrings("1m0s", formatDuration(&b, 59_950, true));
+    try std.testing.expectEqualStrings("2m15s", formatDuration(&b, 135_400, true));
+    try std.testing.expectEqualStrings("1h2m3s", formatDuration(&b, 3_723_000, true));
 }

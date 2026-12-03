@@ -634,9 +634,9 @@ fn lineLoop(k: *Kernel, arena: Allocator, line: *LineClient, s: *repl.Session) !
         line.endLine();
         if (res.err.len > 0) std.debug.print("\x1b[31merror: {s}\x1b[0m\n", .{res.err});
         if (std.mem.eql(u8, res.stop_reason, "cancelled")) std.debug.print("\x1b[33m[cancelled]\x1b[0m\n", .{});
-        const secs = @as(f64, @floatFromInt(util.monoMs(k.io) - start)) / 1000;
+        var db: [32]u8 = undefined;
         var ub: [160]u8 = undefined;
-        std.debug.print("\x1b[2m{s} · {d} step{s} · {d:.1}s{s}\x1b[0m\n\n", .{ k.cfg.model, res.steps, if (res.steps == 1) "" else "s", secs, tui.usageSuffix(&ub, res) });
+        std.debug.print("\x1b[2m{s} · {d} step{s} · {s}{s}\x1b[0m\n\n", .{ k.cfg.model, res.steps, if (res.steps == 1) "" else "s", tui.formatDuration(&db, util.monoMs(k.io) - start, true), tui.usageSuffix(&ub, res) });
     }
 }
 
