@@ -623,8 +623,9 @@ fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
         const m = s.mode();
         try w.print("permissions: {s}{s}\n", .{ m.name(), if (m == .read_only and try s.readOnlyShell(a)) " (shell commands run in an OS sandbox with no write access)" else "" });
     }
-    // the bash tool runs PowerShell on Windows without Git for Windows
-    if (builtin.os.tag == .windows) try w.print("shell: {s}\n", .{platform.shellName(a, k.io, k.env)});
+    // tell the model when the bash tool isn't plain Unix bash (Windows, OI_SHELL, or sh fallback)
+    const sh = platform.shellName(a, k.io, k.env);
+    if (builtin.os.tag == .windows or !std.mem.eql(u8, sh, "bash")) try w.print("shell: {s}\n", .{sh});
     try w.writeAll("</env>");
 
     const agents = [_][]const u8{

@@ -2,6 +2,8 @@
 
 oi runs on Linux (x64, arm64), macOS (arm64) and Windows (x64, arm64). The Linux binaries are fully static and run on any distribution.
 
+On Linux and macOS, the `bash` tool uses `OI_SHELL` if set, otherwise `bash` from `PATH` (or `/bin/bash`), falling back to `sh` (from `PATH` or `/bin/sh`) when `bash` isn't installed.
+
 ## Windows
 
 - The full-screen UI needs Windows Terminal, or conhost on Windows 10 and later.

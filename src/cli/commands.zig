@@ -243,6 +243,7 @@ pub fn doctor(c: Ctx) !u8 {
     try w.print("quickjs-ng  {s}\n", .{std.mem.span(JS_GetVersion())});
     try w.print("sqlite      {s}\n", .{oi.sqlite.version()});
     try w.print("store       {s}\n", .{k.cfg.db_path});
+    try w.print("shell       {s}\n", .{try oi.platform.shellPath(c.arena, c.io(), k.env)});
     try w.print("sandbox     {s} (mode {s}, network {s})\n", .{ oi.sandbox.describe(&sb), @tagName(k.cfg.sandbox), if (k.cfg.network) "on" else "off" });
     try w.print("permission  {s}\n", .{k.cfg.mode.name()});
     const m = k.model;
