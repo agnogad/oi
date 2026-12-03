@@ -25,6 +25,7 @@ const usage =
     \\usage:
     \\  oi [flags]                      interactive session (full-screen terminal UI)
     \\  oi [flags] -p "prompt"          one-shot: run a turn, print the answer, exit
+    \\  oi [flags] --prompt-file <path> one-shot: read the prompt from a file (or - for stdin)
     \\        [--output-format text|json|stream-json] [--image file ...]
     \\  oi sessions                     list recent sessions
     \\  oi log [session]                show a session's event tree (● on head path, ◉ head)
@@ -52,6 +53,8 @@ const usage =
     \\
     \\flags:
     \\  -s, --session <id>   resume a session          -c, --continue   resume the latest session
+    \\      --no-save        ephemeral session: in-memory store, nothing saved to disk
+    \\      --prompt-file <p> read one-shot prompt from a file (or - for stdin)
     \\  -y, --yes            auto mode: a reviewer model approves or blocks risky calls
     \\      --yolo           approve every call, unreviewed
     \\      --read-only      deny writes, shell and MCP
@@ -95,20 +98,43 @@ const OutputFormat = enum { text, json, @"stream-json" };
 
 const Cli = struct {
     prompt: []const u8 = "",
+    prompt_flag: bool = false,
+    prompt_file: ?[]const u8 = null,
     output: OutputFormat = .text,
     images: std.ArrayList([]const u8) = .empty,
     session: []const u8 = "",
+    session_flag: bool = false,
     cont: bool = false,
+    no_save: bool = false,
+    db_flag: bool = false,
     model_flag: bool = false,
+    help: bool = false,
+    version: bool = false,
     cmd: []const u8 = "",
     rest: std.ArrayList([]const u8) = .empty,
     /// The flags that shape a session (mode, sandbox, plugins, store), kept
-    /// for the command the terminal resumes; -s/-c/-m/-p are not.
+    /// for the command the terminal resumes; -s/-c/-m/-p/--prompt-file/--no-save are not.
     keep: std.ArrayList([]const u8) = .empty,
 
     fn keepFlag(cli: *Cli, a: Allocator, flag: []const u8, v: ?[]const u8) !void {
         try cli.keep.append(a, flag);
         if (v) |x| try cli.keep.append(a, x);
+    }
+};
+
+const ParseError = error{ InvalidArgs, OutOfMemory };
+
+const ArgDiag = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn set(d: *ArgDiag, comptime fmt: []const u8, args: anytype) error{InvalidArgs} {
+        d.len = if (std.fmt.bufPrint(&d.buf, fmt, args)) |s| s.len else |_| d.buf.len;
+        return error.InvalidArgs;
+    }
+
+    fn message(d: *const ArgDiag) []const u8 {
+        return d.buf[0..d.len];
     }
 };
 
@@ -119,18 +145,9 @@ fn fail(comptime fmt: []const u8, args: anytype) u8 {
 
 const command_names = [_][]const u8{ "sessions", "log", "rewind", "checkpoint", "doctor", "secret", "rpc", "serve", "replay", "models", "update", "mcp", "login", "logout", "usage" };
 
-fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resume_token: []const u8) !u8 {
-    const args = argv[1..];
-    const io = init.io;
-    const env = init.environ_map;
-    var cfg = try oi.config.defaults(arena, io, env);
-    var diag: oi.config.Diagnostic = .{};
-    oi.config.load(&cfg, arena, io, env, &diag) catch |e| switch (e) {
-        error.InvalidConfig => return fail("{s}", .{diag.message()}),
-        else => |x| return x,
-    };
+const max_prompt_file_bytes: usize = 16 << 20;
 
-    var cli: Cli = .{ .model_flag = util.getenv(env, "OI_MODEL").len > 0 };
+fn parseArgs(arena: Allocator, args: []const []const u8, cfg: *oi.config.Config, cli: *Cli, diag: *ArgDiag) ParseError!void {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -143,23 +160,28 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
             }
         }.value;
         if (eql(u8, a, "-h") or eql(u8, a, "--help")) {
-            try writeStdout(io, usage);
-            return 0;
+            cli.help = true;
+            return;
         } else if (eql(u8, a, "-v") or eql(u8, a, "--version")) {
-            var buf: [64]u8 = undefined;
-            try writeStdout(io, try std.fmt.bufPrint(&buf, "oi {s}\n", .{oi.version}));
-            return 0;
+            cli.version = true;
+            return;
         } else if (eql(u8, a, "-p") or eql(u8, a, "--print")) {
-            cli.prompt = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            cli.prompt = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
+            cli.prompt_flag = true;
+        } else if (eql(u8, a, "--prompt-file")) {
+            cli.prompt_file = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
         } else if (eql(u8, a, "--output-format")) {
-            const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
-            cli.output = std.meta.stringToEnum(OutputFormat, v) orelse return fail("--output-format must be text, json or stream-json", .{});
+            const v = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
+            cli.output = std.meta.stringToEnum(OutputFormat, v) orelse return diag.set("--output-format must be text, json or stream-json", .{});
         } else if (eql(u8, a, "--image")) {
-            try cli.images.append(arena, value(args, &i) orelse return fail("{s} needs a value", .{a}));
+            try cli.images.append(arena, value(args, &i) orelse return diag.set("{s} needs a value", .{a}));
         } else if (eql(u8, a, "-s") or eql(u8, a, "--session")) {
-            cli.session = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            cli.session = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
+            cli.session_flag = true;
         } else if (eql(u8, a, "-c") or eql(u8, a, "--continue")) {
             cli.cont = true;
+        } else if (eql(u8, a, "--no-save")) {
+            cli.no_save = true;
         } else if (eql(u8, a, "-y") or eql(u8, a, "--yes")) {
             cfg.mode = .auto;
             cfg.mode_by_user = true;
@@ -173,10 +195,10 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
             cfg.mode_by_user = true;
             try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "-m") or eql(u8, a, "--model")) {
-            cfg.model = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            cfg.model = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
             cli.model_flag = true;
         } else if (eql(u8, a, "--effort")) {
-            cfg.effort = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            cfg.effort = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
             try cli.keepFlag(arena, a, cfg.effort);
         } else if (eql(u8, a, "--fast")) {
             cfg.fast = true;
@@ -185,24 +207,25 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
             cfg.network = false;
             try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--db")) {
-            cfg.db_path = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            cfg.db_path = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
+            cli.db_flag = true;
             try cli.keepFlag(arena, a, cfg.db_path);
         } else if (eql(u8, a, "--write-root")) {
-            const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            const v = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
             try cfg.write_roots.append(arena, v);
             try cli.keepFlag(arena, a, v);
         } else if (eql(u8, a, "--plugin")) {
-            const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
+            const v = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
             try cfg.plugin_files.append(arena, v);
             try cli.keepFlag(arena, a, v);
         } else if (eql(u8, a, "--no-plugins")) {
             cfg.no_plugins = true;
             try cli.keepFlag(arena, a, null);
         } else if (eql(u8, a, "--sandbox")) {
-            const v = value(args, &i) orelse return fail("{s} needs a value", .{a});
-            cfg.sandbox = oi.config.SandboxMode.parse(v) orelse return fail("--sandbox must be on|require|off", .{});
+            const v = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
+            cfg.sandbox = oi.config.SandboxMode.parse(v) orelse return diag.set("--sandbox must be on|require|off", .{});
             try cli.keepFlag(arena, a, v);
-        } else if (cli.cmd.len == 0 and !std.mem.startsWith(u8, a, "-") and cli.prompt.len == 0) {
+        } else if (cli.cmd.len == 0 and !std.mem.startsWith(u8, a, "-") and !cli.prompt_flag and cli.prompt_file == null) {
             cli.cmd = a;
         } else {
             try cli.rest.append(arena, a);
@@ -212,6 +235,7 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
     const known = for (command_names) |c| {
         if (std.mem.eql(u8, c, cli.cmd)) break true;
     } else cli.cmd.len == 0;
+    var positional_prompt = false;
     if (!known) {
         // `oi fix the tests` is a one-shot prompt
         var words: std.ArrayList([]const u8) = .empty;
@@ -219,6 +243,79 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
         try words.appendSlice(arena, cli.rest.items);
         cli.prompt = try std.mem.join(arena, " ", words.items);
         cli.cmd = "";
+        positional_prompt = true;
+    }
+
+    if (cli.no_save) {
+        if (cli.cont) return diag.set("--no-save cannot be used with --continue (-c)", .{});
+        if (cli.session_flag) return diag.set("--no-save cannot be used with --session (-s)", .{});
+        if (cli.db_flag) return diag.set("--no-save cannot be used with --db", .{});
+        cfg.no_save = true;
+        cfg.db_path = ":memory:";
+    }
+
+    if (cli.prompt_file != null) {
+        if (cli.prompt_flag) return diag.set("cannot use both -p and --prompt-file", .{});
+        if (positional_prompt or cli.cmd.len > 0 or cli.rest.items.len > 0) {
+            return diag.set("cannot combine --prompt-file with positional arguments", .{});
+        }
+    }
+}
+
+fn readPromptFile(arena: Allocator, io: Io, path: []const u8, diag: *ArgDiag) ParseError![]const u8 {
+    if (path.len == 0) return diag.set("--prompt-file needs a path", .{});
+    const is_stdin = std.mem.eql(u8, path, "-");
+    const raw: []u8 = if (is_stdin) blk: {
+        var buf: [4096]u8 = undefined;
+        var r = Io.File.stdin().readerStreaming(io, &buf);
+        break :blk r.interface.allocRemaining(arena, .limited(max_prompt_file_bytes)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return diag.set("prompt from stdin exceeds {d} MiB limit", .{max_prompt_file_bytes >> 20}),
+            else => return diag.set("cannot read prompt from stdin", .{}),
+        };
+    } else Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_prompt_file_bytes)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return diag.set("prompt file {s} exceeds {d} MiB limit", .{ path, max_prompt_file_bytes >> 20 }),
+        else => return diag.set("cannot read prompt file {s}: {s}", .{ path, @errorName(e) }),
+    };
+    if (util.trimSpace(raw).len == 0) {
+        if (is_stdin) return diag.set("prompt from stdin is empty", .{});
+        return diag.set("prompt file {s} is empty", .{path});
+    }
+    return std.mem.trimEnd(u8, raw, "\r\n");
+}
+
+fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resume_token: []const u8) !u8 {
+    const args = argv[1..];
+    const io = init.io;
+    const env = init.environ_map;
+    var cfg = try oi.config.defaults(arena, io, env);
+    var diag: oi.config.Diagnostic = .{};
+    oi.config.load(&cfg, arena, io, env, &diag) catch |e| switch (e) {
+        error.InvalidConfig => return fail("{s}", .{diag.message()}),
+        else => |x| return x,
+    };
+
+    var cli: Cli = .{ .model_flag = util.getenv(env, "OI_MODEL").len > 0 };
+    var arg_diag: ArgDiag = .{};
+    parseArgs(arena, args, &cfg, &cli, &arg_diag) catch |e| switch (e) {
+        error.InvalidArgs => return fail("{s}", .{arg_diag.message()}),
+        else => |x| return x,
+    };
+    if (cli.help) {
+        try writeStdout(io, usage);
+        return 0;
+    }
+    if (cli.version) {
+        var buf: [64]u8 = undefined;
+        try writeStdout(io, try std.fmt.bufPrint(&buf, "oi {s}\n", .{oi.version}));
+        return 0;
+    }
+    if (cli.prompt_file) |path| {
+        cli.prompt = readPromptFile(arena, io, path, &arg_diag) catch |e| switch (e) {
+            error.InvalidArgs => return fail("{s}", .{arg_diag.message()}),
+            else => |x| return x,
+        };
     }
 
     const eql = std.mem.eql;
@@ -294,7 +391,7 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
         }
     }
 
-    if (cli.images.items.len > 0 and cli.prompt.len == 0) return fail("--image needs a prompt (-p)", .{});
+    if (cli.images.items.len > 0 and cli.prompt.len == 0) return fail("--image needs a prompt (-p or --prompt-file)", .{});
     if (cli.prompt.len > 0) {
         if (sid.len == 0) sid = try k.newSession(arena);
         var blocks = json.emptyArray(arena);
@@ -334,9 +431,15 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
             return 1;
         }
         var usage_buf: [160]u8 = undefined;
-        std.debug.print("\x1b[2m[{s} · session {s} · {s} · {d} step{s}{s}]\x1b[0m\n", .{
-            k.cfg.model, sid, res.stop_reason, res.steps, if (res.steps == 1) "" else "s", tui.usageSuffix(&usage_buf, res),
-        });
+        if (k.cfg.no_save) {
+            std.debug.print("\x1b[2m[{s} · ephemeral · {s} · {d} step{s}{s}]\x1b[0m\n", .{
+                k.cfg.model, res.stop_reason, res.steps, if (res.steps == 1) "" else "s", tui.usageSuffix(&usage_buf, res),
+            });
+        } else {
+            std.debug.print("\x1b[2m[{s} · session {s} · {s} · {d} step{s}{s}]\x1b[0m\n", .{
+                k.cfg.model, sid, res.stop_reason, res.steps, if (res.steps == 1) "" else "s", tui.usageSuffix(&usage_buf, res),
+            });
+        }
         return if (std.mem.eql(u8, res.stop_reason, "cancelled")) 130 else 0;
     }
 
@@ -347,7 +450,7 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
     session.setSid(sid);
     var code: u8 = 0;
     if (stdin_tty and (Io.File.stderr().isTty(io) catch false)) {
-        const opts: tui.Options = if (resume_token.len > 0) .{
+        const opts: tui.Options = if (resume_token.len > 0 and !k.cfg.no_save) .{
             .resume_token = resume_token,
             .resume_cmd = try resumeCommand(arena, io, argv[0], cli.keep.items),
         } else .{};
@@ -587,7 +690,10 @@ const JsonSink = struct {
 fn printBanner(k: *Kernel, arena: Allocator, sid: []const u8) void {
     var sb: [128]u8 = undefined;
     const sandbox = if (k.cfg.sandbox == .off) "off" else oi.sandbox.describe(&sb);
-    std.debug.print("\x1b[1;36m●\x1b[0m \x1b[1moi\x1b[0m {s}  \x1b[2m{s} · {s} · sandbox: {s}\x1b[0m\n", .{ oi.version, k.cfg.model, k.cfg.mode.name(), sandbox });
+    std.debug.print("\x1b[1;36m●\x1b[0m \x1b[1moi\x1b[0m {s}  \x1b[2m{s} · {s} · sandbox: {s}{s}\x1b[0m\n", .{
+        oi.version, k.cfg.model, k.cfg.mode.name(), sandbox,
+        if (k.cfg.no_save) " · ephemeral" else "",
+    });
     if (sid.len > 0) {
         if (k.store.getSession(arena, sid) catch null) |info| {
             std.debug.print("  \x1b[2mresumed {s} · {d} events · {s}\x1b[0m\n", .{ info.id, info.n_events, util.firstLine(info.title, 60) });
@@ -643,6 +749,122 @@ fn lineLoop(k: *Kernel, arena: Allocator, line: *LineClient, s: *repl.Session) !
         var ub: [160]u8 = undefined;
         std.debug.print("\x1b[2m{s} · {d} step{s} · {s}{s}\x1b[0m\n\n", .{ k.cfg.model, res.steps, if (res.steps == 1) "" else "s", tui.formatDuration(&db, util.monoMs(k.io) - start, true), tui.usageSuffix(&ub, res) });
     }
+}
+
+test "parseArgs: --no-save sets in-memory store and rejects conflicting flags" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // --no-save overrides default/env db_path with :memory:
+    {
+        var cfg: oi.config.Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+        var cli: Cli = .{};
+        var diag: ArgDiag = .{};
+        try parseArgs(a, &.{ "--no-save", "-p", "hi" }, &cfg, &cli, &diag);
+        try std.testing.expect(cli.no_save);
+        try std.testing.expect(cfg.no_save);
+        try std.testing.expectEqualStrings(":memory:", cfg.db_path);
+        try std.testing.expectEqualStrings("hi", cli.prompt);
+    }
+
+    // conflicts: -c / --continue, -s / --session, --db
+    const cases = [_]struct { args: []const []const u8, want: []const u8 }{
+        .{ .args = &.{ "--no-save", "-c" }, .want = "--no-save cannot be used with --continue (-c)" },
+        .{ .args = &.{ "--continue", "--no-save" }, .want = "--no-save cannot be used with --continue (-c)" },
+        .{ .args = &.{ "--no-save", "-s", "s_1" }, .want = "--no-save cannot be used with --session (-s)" },
+        .{ .args = &.{ "--session", "s_1", "--no-save" }, .want = "--no-save cannot be used with --session (-s)" },
+        .{ .args = &.{ "--no-save", "--db", "/tmp/x.db" }, .want = "--no-save cannot be used with --db" },
+        .{ .args = &.{ "--db", ":memory:", "--no-save" }, .want = "--no-save cannot be used with --db" },
+    };
+    for (cases) |c| {
+        var cfg: oi.config.Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+        var cli: Cli = .{};
+        var diag: ArgDiag = .{};
+        try std.testing.expectError(error.InvalidArgs, parseArgs(a, c.args, &cfg, &cli, &diag));
+        try std.testing.expectEqualStrings(c.want, diag.message());
+    }
+}
+
+test "parseArgs: --prompt-file parsing and conflict checks" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // file path + flags
+    {
+        var cfg: oi.config.Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+        var cli: Cli = .{};
+        var diag: ArgDiag = .{};
+        try parseArgs(a, &.{ "--no-save", "--prompt-file", "prompt.txt", "--output-format", "json", "--image", "a.png" }, &cfg, &cli, &diag);
+        try std.testing.expectEqualStrings("prompt.txt", cli.prompt_file.?);
+        try std.testing.expect(cfg.no_save);
+        try std.testing.expectEqual(OutputFormat.json, cli.output);
+        try std.testing.expectEqual(@as(usize, 1), cli.images.items.len);
+        try std.testing.expectEqualStrings("a.png", cli.images.items[0]);
+    }
+
+    // stdin sentinel "-"
+    {
+        var cfg: oi.config.Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+        var cli: Cli = .{};
+        var diag: ArgDiag = .{};
+        try parseArgs(a, &.{ "--prompt-file", "-" }, &cfg, &cli, &diag);
+        try std.testing.expectEqualStrings("-", cli.prompt_file.?);
+    }
+
+    // conflicts and missing value
+    const cases = [_]struct { args: []const []const u8, want: []const u8 }{
+        .{ .args = &.{"--prompt-file"}, .want = "--prompt-file needs a value" },
+        .{ .args = &.{ "-p", "hi", "--prompt-file", "p.txt" }, .want = "cannot use both -p and --prompt-file" },
+        .{ .args = &.{ "--prompt-file", "p.txt", "--print", "hi" }, .want = "cannot use both -p and --prompt-file" },
+        .{ .args = &.{ "--prompt-file", "p.txt", "extra" }, .want = "cannot combine --prompt-file with positional arguments" },
+        .{ .args = &.{ "extra", "--prompt-file", "p.txt" }, .want = "cannot combine --prompt-file with positional arguments" },
+        .{ .args = &.{ "sessions", "--prompt-file", "p.txt" }, .want = "cannot combine --prompt-file with positional arguments" },
+    };
+    for (cases) |c| {
+        var cfg: oi.config.Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+        var cli: Cli = .{};
+        var diag: ArgDiag = .{};
+        try std.testing.expectError(error.InvalidArgs, parseArgs(a, c.args, &cfg, &cli, &diag));
+        try std.testing.expectEqualStrings(c.want, diag.message());
+    }
+}
+
+test "readPromptFile reads multi-line files and rejects missing or empty files" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "multi.txt", .data = "  line one\nline two\n\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.txt", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blank.txt", .data = "   \t\r\n  \n" });
+
+    var diag: ArgDiag = .{};
+    const multi_path = try util.join(a, &.{ root, "multi.txt" });
+    const got = try readPromptFile(a, io, multi_path, &diag);
+    try std.testing.expectEqualStrings("  line one\nline two", got);
+
+    const empty_path = try util.join(a, &.{ root, "empty.txt" });
+    try std.testing.expectError(error.InvalidArgs, readPromptFile(a, io, empty_path, &diag));
+    try std.testing.expect(std.mem.find(u8, diag.message(), "is empty") != null);
+
+    const blank_path = try util.join(a, &.{ root, "blank.txt" });
+    try std.testing.expectError(error.InvalidArgs, readPromptFile(a, io, blank_path, &diag));
+    try std.testing.expect(std.mem.find(u8, diag.message(), "is empty") != null);
+
+    const missing_path = try util.join(a, &.{ root, "nope.txt" });
+    try std.testing.expectError(error.InvalidArgs, readPromptFile(a, io, missing_path, &diag));
+    try std.testing.expect(std.mem.find(u8, diag.message(), "cannot read prompt file") != null);
+
+    try std.testing.expectError(error.InvalidArgs, readPromptFile(a, io, "", &diag));
+    try std.testing.expectEqualStrings("--prompt-file needs a path", diag.message());
 }
 
 test {

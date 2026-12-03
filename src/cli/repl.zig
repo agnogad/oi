@@ -336,7 +336,10 @@ pub const Session = struct {
             var b1: [16]u8 = undefined;
             var b2: [16]u8 = undefined;
             var sb: [128]u8 = undefined;
-            try w.print("session   {s}\n", .{if (s.sid.len > 0) s.sid else "(new; created by the first message)"});
+            try w.print("session   {s}{s}\n", .{
+                if (s.sid.len > 0) s.sid else "(new; created by the first message)",
+                if (k.cfg.no_save) " (ephemeral)" else "",
+            });
             try w.print("model     {s} · {s} · context {s} · max out {s}{s}\n", .{ k.cfg.model, m.api.name(), util.humanTokens(&b1, m.context_window), util.humanTokens(&b2, m.max_output), if (m.reasoning) " · reasoning" else "" });
             const eff = m.effort(k.cfg.effort);
             if (eff.len > 0) try w.print("effort    {s}\n", .{eff});

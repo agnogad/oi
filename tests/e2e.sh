@@ -1443,5 +1443,123 @@ EOF
 SCRIPT=t2; out=$(OSC7577_TOKEN=test-token-0123456789abcdef run "$W" --yolo -p "x" 2>&1)
 check "the terminal's resume token never reaches a child" 'grep -q "resume-token=\\[\\]" <<<"$out"' "$out"
 
+section "CLI · --no-save and --prompt-file"
+W="$T/wcli"; mkdir -p "$W"
+echo "$PNG_B64" | base64 -d > "$W/logo.png"
+mock ns1 <<'EOF'
+{"tool":"bash","input":{"command":"seq 1 30000"}}
+{"text":"ephemeral ok"}
+EOF
+before_sessions=$(sqlite3 "$OI_DB" "select count(*) from sessions")
+SCRIPT=ns1; out=$(XDG_DATA_HOME="$T/eph-data" run "$W" --yolo --no-save -p "ephemeral one-shot" 2>&1); rc=$?
+after_sessions=$(sqlite3 "$OI_DB" "select count(*) from sessions")
+check "--no-save one-shot succeeds, shows ephemeral, leaves oi.db and tool-output untouched" '[ $rc -eq 0 ] && grep -q "ephemeral ok" <<<"$out" && grep -q "· ephemeral ·" <<<"$out" && [ "$before_sessions" = "$after_sessions" ] && [ ! -e "$T/eph-data/oi/tool-output" ]' "$out"
+
+mock ns2 <<'EOF'
+{"text":"line reply"}
+EOF
+SCRIPT=ns2; out=$(printf 'hello line\n/status\n/exit\n' | OI_DB="$T/eph-line/oi.db" XDG_DATA_HOME="$T/eph-line-data" run "$W" --yolo --no-save 2>&1); rc=$?
+check "--no-save line mode shows ephemeral and creates no db or history file" '[ $rc -eq 0 ] && grep -q "· ephemeral" <<<"$out" && grep -q "(ephemeral)" <<<"$out" && grep -q "line reply" <<<"$out" && [ ! -e "$T/eph-line/oi.db" ] && [ ! -e "$T/eph-line/history" ]' "$out"
+
+mock ns_tui <<'EOF'
+{"text":"tui ephemeral reply"}
+EOF
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/ns_tui.jsonl" OI_DB="$T/eph-tui/oi.db" XDG_DATA_HOME="$T/eph-tui-data" OSC7577_TOKEN=test-token-0123456789abcdef timeout 30 python3 - "$OI" <<'PY' 2>&1
+import fcntl, os, pty, re, select, struct, sys, termios, time
+W, H = 110, 32
+oi = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(oi, [oi, "--no-save", "--yolo"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+raw = bytearray()
+def drain(t=0.5):
+    end = time.time() + t
+    while time.time() < end:
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                d = os.read(fd, 65536)
+                if not d: break
+                raw.extend(d)
+            except OSError:
+                break
+def until(needle, t=10):
+    end = time.time() + t
+    while needle.encode() not in raw and time.time() < end:
+        drain(0.1)
+    assert needle.encode() in raw, f"missing {needle!r}"
+until("ephemeral")
+os.write(fd, b"hi ephemeral\r")
+until("tui ephemeral reply", 15)
+os.write(fd, b"\x04")
+while True:
+    try:
+        d = os.read(fd, 65536)
+        if not d: break
+        raw.extend(d)
+    except OSError:
+        break
+_, st = os.waitpid(pid, 0)
+rc = os.waitstatus_to_exitcode(st)
+osc7501 = re.findall(rb"\x1b\]7501;([^\x07]*)\x07", raw)
+osc7577 = re.findall(rb"\x1b\]7577;([^\x07]*)\x07", raw)
+assert rc == 0, rc
+assert osc7501, "expected OSC 7501 status reports"
+assert not osc7577, f"unexpected OSC 7577 resume reports: {osc7577}"
+assert b"ephemeral session (not saved)" in raw, "expected ephemeral exit note"
+assert b"resume with: oi -s" not in raw, "must not suggest resuming an ephemeral session"
+print("tui-ephemeral-ok")
+PY
+)
+check "--no-save TUI shows ephemeral, suppresses OSC 7577, and writes no db or history" 'grep -q "^tui-ephemeral-ok$" <<<"$out" && [ ! -e "$T/eph-tui/oi.db" ] && [ ! -e "$T/eph-tui/history" ]' "$out"
+
+out=$(cd "$W" && "$OI" --no-save -c 2>&1); rc=$?
+check "--no-save rejects -c/--continue" '[ $rc -eq 2 ] && grep -q "cannot be used with --continue" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" --no-save -s s_1 2>&1); rc=$?
+check "--no-save rejects -s/--session" '[ $rc -eq 2 ] && grep -q "cannot be used with --session" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" --no-save --db "$T/nope.db" 2>&1); rc=$?
+check "--no-save rejects --db" '[ $rc -eq 2 ] && grep -q "cannot be used with --db" <<<"$out"' "$out"
+
+printf '  first line\nsecond line\nthird line\n' > "$W/prompt.txt"
+printf '   \t\n\n' > "$W/blank.txt"
+mock pf_file <<'EOF'
+{"text":"prompt file ok"}
+EOF
+SCRIPT=pf_file; out=$(run "$W" --yolo --no-save --prompt-file "$W/prompt.txt" --output-format json --image "$W/logo.png" 2>&1); rc=$?
+python3 - "$out" "$T/pf_file.rec" <<'PY' && ok "--prompt-file runs multi-line prompt with --no-save, --output-format json, --image" || bad "--prompt-file multi-line" "$out"
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["is_error"] is False and res["result"] == "prompt file ok", res
+req = json.loads(open(sys.argv[2]).readline())
+content = req["messages"][0]["content"]
+assert any(b["type"] == "image" for b in content), content
+texts = [b["text"] for b in content if b["type"] == "text"]
+assert any("  first line\nsecond line\nthird line" in t for t in texts), texts
+PY
+check "--prompt-file --no-save leaves oi.db untouched" '[ "$(sqlite3 "$OI_DB" "select count(*) from sessions")" = "$after_sessions" ]'
+
+mock pf_stdin <<'EOF'
+{"text":"stdin prompt ok"}
+EOF
+SCRIPT=pf_stdin; out=$(printf 'stdin line 1\nstdin line 2\n' | run "$W" --yolo --no-save --prompt-file - 2>&1); rc=$?
+python3 - "$out" "$T/pf_stdin.rec" "$rc" <<'PY' && ok "--prompt-file - reads multi-line prompt from stdin" || bad "--prompt-file -" "$out"
+import json, sys
+assert int(sys.argv[3]) == 0 and "stdin prompt ok" in sys.argv[1], sys.argv[1]
+req = json.loads(open(sys.argv[2]).readline())
+msg = json.dumps(req["messages"][0])
+assert "stdin line 1\\nstdin line 2" in msg, msg
+PY
+
+out=$(cd "$W" && "$OI" --prompt-file "$W/missing.txt" 2>&1); rc=$?
+check "--prompt-file rejects missing file" '[ $rc -eq 2 ] && grep -q "cannot read prompt file" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" --prompt-file "$W/blank.txt" 2>&1); rc=$?
+check "--prompt-file rejects empty/whitespace file" '[ $rc -eq 2 ] && grep -q "is empty" <<<"$out"' "$out"
+out=$(printf '  \n' | (cd "$W" && "$OI" --prompt-file - 2>&1)); rc=$?
+check "--prompt-file - rejects empty stdin" '[ $rc -eq 2 ] && grep -q "prompt from stdin is empty" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" -p "hi" --prompt-file "$W/prompt.txt" 2>&1); rc=$?
+check "--prompt-file rejects combination with -p" '[ $rc -eq 2 ] && grep -q "cannot use both -p and --prompt-file" <<<"$out"' "$out"
+out=$(cd "$W" && "$OI" --prompt-file "$W/prompt.txt" extra 2>&1); rc=$?
+check "--prompt-file rejects extra positional arguments" '[ $rc -eq 2 ] && grep -q "cannot combine --prompt-file with positional arguments" <<<"$out"' "$out"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ $fail -eq 0 ]

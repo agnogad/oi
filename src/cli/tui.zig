@@ -155,8 +155,12 @@ pub const Editor = struct {
 
     pub fn init(e: *Editor, k: *Kernel) void {
         e.files_root = k.cfg.cwd;
-        if (!std.mem.eql(u8, k.cfg.db_path, ":memory:")) {
-            e.hist_path = util.join(k.arena.allocator(), &.{ util.dirname(k.cfg.db_path), "history" }) catch "";
+        e.initHistory(k.arena.allocator(), k.cfg.db_path, k.cfg.no_save);
+    }
+
+    fn initHistory(e: *Editor, arena: Allocator, db_path: []const u8, no_save: bool) void {
+        if (!no_save and !std.mem.eql(u8, db_path, ":memory:")) {
+            e.hist_path = util.join(arena, &.{ util.dirname(db_path), "history" }) catch "";
             e.historyLoad();
         }
         e.hist_idx = e.history.items.len;
@@ -1966,19 +1970,28 @@ pub const Ui = struct {
         const model = if (eff.len == 0) k.cfg.model else ui.fmt("{s} · {s}", .{ k.cfg.model, eff });
         var sb: [128]u8 = undefined;
         const Line = struct { []const u8, []const u8 };
-        const info = [_]Line{
-            .{ "model", model },
-            .{ "mode", k.cfg.mode.name() },
-            .{ "sandbox", if (k.cfg.sandbox == .off) "off" else oi.sandbox.describe(&sb) },
-            .{ "cwd", repl.homePath(a, k.env, k.cfg.cwd) },
-        };
+        var info_buf: [5]Line = undefined;
+        var info_n: usize = 0;
+        info_buf[info_n] = .{ "model", model };
+        info_n += 1;
+        info_buf[info_n] = .{ "mode", k.cfg.mode.name() };
+        info_n += 1;
+        info_buf[info_n] = .{ "sandbox", if (k.cfg.sandbox == .off) "off" else oi.sandbox.describe(&sb) };
+        info_n += 1;
+        info_buf[info_n] = .{ "cwd", repl.homePath(a, k.env, k.cfg.cwd) };
+        info_n += 1;
+        if (k.cfg.no_save) {
+            info_buf[info_n] = .{ "session", "ephemeral (not saved)" };
+            info_n += 1;
+        }
+        const info = info_buf[0..info_n];
         const keys = [_]Line{
             .{ "/", "browse commands" },
             .{ "/provider", "connect a model provider" },
             .{ "/resume", "pick up an earlier session" },
             .{ "shift+tab", "change the permission mode" },
         };
-        const n: i32 = 3 + info.len + 1 + keys.len;
+        const n: i32 = @intCast(3 + info.len + 1 + keys.len);
         const bw = @min(w, 60);
         const bx = x + @divTrunc(w - bw, 2);
         const by = y + @max(0, @divTrunc(hh - n, 2));
@@ -2111,7 +2124,8 @@ pub const Ui = struct {
         const mx = x + 1 + scr.strWidth(k.cfg.model);
         ui.foot[1] = .{ .x0 = x + 1, .x1 = mx, .cmd = "model" };
         ui.foot[2] = if (eff.len > 0) .{ .x0 = mx + 3, .x1 = mx + 3 + scr.strWidth(eff), .cmd = "effort" } else .{};
-        left = ui.fmt("{s} · {s}", .{ left, if (ui.s.sid.len > 0) oi.checkpoint.shortId(ui.s.sid) else "new session" });
+        const session_label = if (k.cfg.no_save) "ephemeral" else if (ui.s.sid.len > 0) oi.checkpoint.shortId(ui.s.sid) else "new session";
+        left = ui.fmt("{s} · {s}", .{ left, session_label });
         var right = right_in;
         if (armed(ui.io, ui.ed.ctrl_c_at, 2000)) {
             right = "press ctrl+c again to exit";
@@ -2249,7 +2263,7 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
         .tick_arena = .init(gpa),
         .owned = .init(gpa),
         .mode_seen = k.cfg.mode,
-        .report = .{ .token = opts.resume_token, .cmd = opts.resume_cmd },
+        .report = if (k.cfg.no_save) .{} else .{ .token = opts.resume_token, .cmd = opts.resume_cmd },
     };
     defer ui.deinit();
     ui.ed.init(k);
@@ -2308,7 +2322,13 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
     term.restore(tty, &ui.saved);
     if (ui.captured) |c| c.cap.stop();
     term.close(tty);
-    if (s.sid.len > 0) std.debug.print("\x1b[2msession {s} · resume with: oi -s {s}\x1b[0m\n", .{ s.sid, oi.checkpoint.shortId(s.sid) });
+    if (s.sid.len > 0) {
+        if (k.cfg.no_save) {
+            std.debug.print("\x1b[2mephemeral session (not saved)\x1b[0m\n", .{});
+        } else {
+            std.debug.print("\x1b[2msession {s} · resume with: oi -s {s}\x1b[0m\n", .{ s.sid, oi.checkpoint.shortId(s.sid) });
+        }
+    }
     return 0;
 }
 
@@ -2410,4 +2430,67 @@ test formatDuration {
     try std.testing.expectEqualStrings("1m0s", formatDuration(&b, 59_950, true));
     try std.testing.expectEqualStrings("2m15s", formatDuration(&b, 135_400, true));
     try std.testing.expectEqualStrings("1h2m3s", formatDuration(&b, 3_723_000, true));
+}
+
+test "editor history does not touch disk in no-save or :memory: mode" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const db_path = try util.join(a, &.{ root, "oi.db" });
+    const hist_path = try util.join(a, &.{ root, "history" });
+
+    // no_save = true: keeps in-memory history for the session, never creates history file
+    {
+        var ed: Editor = .{ .gpa = std.testing.allocator, .io = io };
+        defer ed.deinit();
+        ed.initHistory(a, db_path, true);
+        try std.testing.expectEqualStrings("", ed.hist_path);
+        ed.historyAdd("ephemeral one");
+        ed.historyAdd("ephemeral\ntwo");
+        ed.historyAdd("ephemeral\ntwo"); // duplicate suppressed
+        try std.testing.expectEqual(@as(usize, 2), ed.history.items.len);
+        try std.testing.expectEqualStrings("ephemeral one", ed.history.items[0]);
+        try std.testing.expectEqualStrings("ephemeral\ntwo", ed.history.items[1]);
+        try std.testing.expect(!util.exists(io, hist_path));
+    }
+
+    // :memory: db_path also never touches disk
+    {
+        var ed: Editor = .{ .gpa = std.testing.allocator, .io = io };
+        defer ed.deinit();
+        ed.initHistory(a, ":memory:", false);
+        try std.testing.expectEqualStrings("", ed.hist_path);
+        ed.historyAdd("in memory");
+        try std.testing.expectEqual(@as(usize, 1), ed.history.items.len);
+        try std.testing.expect(!util.exists(io, hist_path));
+    }
+
+    // normal mode writes history to disk and reloads it
+    {
+        var ed: Editor = .{ .gpa = std.testing.allocator, .io = io };
+        defer ed.deinit();
+        ed.initHistory(a, db_path, false);
+        ed.historyAdd("saved prompt");
+        try std.testing.expect(util.exists(io, hist_path));
+    }
+
+    // no_save = true with an existing history file: starts fresh and leaves the file untouched
+    {
+        const before = util.readFile(a, io, hist_path, 4096).?;
+        var ed: Editor = .{ .gpa = std.testing.allocator, .io = io };
+        defer ed.deinit();
+        ed.initHistory(a, db_path, true);
+        try std.testing.expectEqual(@as(usize, 0), ed.history.items.len);
+        ed.historyAdd("do not persist");
+        try std.testing.expectEqual(@as(usize, 1), ed.history.items.len);
+        const after = util.readFile(a, io, hist_path, 4096).?;
+        try std.testing.expectEqualStrings(before, after);
+    }
 }

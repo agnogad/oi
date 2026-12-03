@@ -87,6 +87,9 @@ pub const Config = struct {
     cwd: []const u8,
     data_dir: []const u8,
     db_path: []const u8,
+    /// Ephemeral session (`--no-save`): in-memory store, no prompt history or
+    /// tool-output spills written to disk.
+    no_save: bool = false,
     /// Only "mock" is special (tests); otherwise part of `model`.
     provider: []const u8 = "",
     /// "provider/model"; bare ids resolve through the catalog.

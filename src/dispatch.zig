@@ -648,7 +648,7 @@ fn deliver(p: *Pending, k: *Kernel) void {
     // (Codemode scripts and plugins filter output themselves: they get it
     // cut in the middle.)
     var note: []const u8 = "";
-    if (p.dc.origin == .loop and content.len > tools.max_output) {
+    if (!k.cfg.no_save and p.dc.origin == .loop and content.len > tools.max_output) {
         if (spill.spill(sa, k.io, k.cfg.data_dir, s.sid, p.dc.call_id, name, content)) |sp| {
             content = sp.preview;
             note = sp.note;
