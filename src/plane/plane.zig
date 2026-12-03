@@ -482,6 +482,7 @@ const Chain = struct {
 
 const ext_vtable: Kernel.Extension.VTable = .{
     .resolve = extResolve,
+    .tool_schema = extToolSchema,
     .start = extStart,
     .has_hook = extHasHook,
     .hook = extHook,
@@ -531,6 +532,36 @@ fn extResolve(ptr: *anyopaque, name: []const u8, who: Kernel.SessionRef) ?dispat
         if (sup.serverFor(n.server, who) != null) {
             return .{ .kind = .mcp, .class = .remote, .name = name, .mcp_server = n.server, .mcp_tool = n.tool, .taint = true, .envelope = true };
         }
+    }
+    return null;
+}
+
+fn extToolSchema(ptr: *anyopaque, a: Allocator, name: []const u8, who: Kernel.SessionRef) ?json.Value {
+    const p = self(ptr);
+    const sup = mcpFor(p, who);
+    const eql = std.mem.eql;
+    if (eql(u8, name, "tool_search") or eql(u8, name, "codemode")) {
+        const meta = json.parseOrNull(a, meta_tools_schema) orelse return null;
+        for (json.items(meta)) |t| {
+            if (eql(u8, json.str(t, "name"), name)) return json.get(t, "input_schema");
+        }
+        return null;
+    }
+    if (sup.anyFor(who)) {
+        for (resource_tools) |d| {
+            if (eql(u8, d.name, name)) {
+                const def = json.parseOrNull(a, d.schema) orelse return null;
+                return json.get(def, "input_schema");
+            }
+        }
+    }
+    if (p.findTool(name)) |t| {
+        const s = json.parseOrNull(a, t.schema) orelse return null;
+        return if (s == .object) s else null;
+    }
+    if (sup.lookup(p.k, a, name, who)) |row| {
+        const s = json.parseOrNull(a, row.schema) orelse return null;
+        return if (s == .object) s else null;
     }
     return null;
 }
@@ -1580,4 +1611,69 @@ test "oi.llm.complete calls the model; fetch and spawn refuse what isn't granted
     const last = lines.next().?;
     try testing.expect(std.mem.find(u8, last, "needs the session_id of a running session") != null);
     try testing.expectEqualStrings("plugin probe has no secret \"token\" (set plugins.probe.secrets.token in your config.json)", lines.next().?);
+}
+
+test "dispatch coerces plugin and MCP tool inputs before before_tool hooks" {
+    var t: TestKernel = undefined;
+    try t.init();
+    defer t.deinit();
+    const k = t.k;
+    const io = t.threaded.io();
+    try t.tmp.dir.createDirPath(io, ".oi");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = ".oi/mcp.json", .data = "{\"mcpServers\":{\"gh\":{\"command\":\"true\"}}}" });
+    var diag: Kernel.Diagnostic = .{};
+    try start(k, &diag);
+    const p = of(k).?;
+    const src =
+        \\globalThis.hook_saw = "";
+        \\oi.on("before_tool", ({ name, input }) => {
+        \\  if (name === "search_issues") {
+        \\    hook_saw = `${typeof input.filter}:${Array.isArray(input.filter.tags)}:${input.filter.status}`;
+        \\  }
+        \\});
+        \\oi.registerTool({
+        \\  name: "search_issues",
+        \\  description: "search",
+        \\  input_schema: {
+        \\    type: "object",
+        \\    properties: {
+        \\      filter: {
+        \\        type: "object",
+        \\        properties: {
+        \\          status: { type: "string" },
+        \\          tags: { type: "array", items: { type: "string" } }
+        \\        }
+        \\      },
+        \\      note: { type: "string" }
+        \\    }
+        \\  }
+        \\}, (input) => `${hook_saw}|${typeof input.filter}:${input.filter.tags.join(",")}|${typeof input.note}:${input.note}`);
+    ;
+    try testing.expect(p.loadSource("coerce", "<test>", src) == null);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var got: TestGot = .{};
+    const input = try json.parse(a,
+        \\{"filter":"{\"status\":\"open\",\"tags\":\"[\\\"bug\\\",\\\"p1\\\"]\"}","note":"{\"raw\":true}"}
+    );
+    dispatch.start(k, .{ .scope = k.base }, "search_issues", input, .init(&got, TestGot.f));
+    try testing.expect(k.pumpUntil(&got.done));
+    const content = json.str(try json.parse(a, got.text()), "content");
+    try testing.expectEqualStrings("object:true:open|object:bug,p1|string:{\"raw\":true}", gate.stripTaint(content));
+
+    // MCP catalog schema lookup + coercion
+    try k.store.catalogPut("gh", &.{.{
+        .server = "gh",
+        .name = "list_issues",
+        .description = "list",
+        .schema = "{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":[\"object\",\"null\"]},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+    }});
+    const mcp_schema = dispatch.toolSchema(k, a, "mcp__gh__list_issues", .{ .cwd = k.cfg.cwd }).?;
+    const mcp_in = try json.parse(a, "{\"filter\":\"{\\\"state\\\":\\\"open\\\"}\",\"labels\":\"[\\\"bug\\\"]\"}");
+    const coerced = try dispatch.coerceInput(a, mcp_schema, mcp_in);
+    try testing.expect(coerced.changed);
+    try testing.expectEqualStrings("open", json.str(json.get(coerced.value, "filter").?, "state"));
+    try testing.expectEqualStrings("bug", json.asStr(json.arr(coerced.value, "labels")[0]).?);
 }

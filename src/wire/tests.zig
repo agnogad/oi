@@ -534,6 +534,18 @@ test "completions stream" {
     try expectStr("call_1", json.str(c[3], "id"));
     try testing.expectEqual(@as(usize, 0), json.get(c[3], "input").?.object.count());
     try expectStr("{oops", res.invalid_inputs.get("call_1").?);
+
+    // double-encoded top-level arguments string unwraps to an object; plain strings stay invalid
+    const dbl = try stream(completions, a, &.{
+        .{ "", chunk ++ "{\"tool_calls\":[{\"index\":0,\"id\":\"call_dbl\",\"function\":{\"name\":\"read\",\"arguments\":\"\\\"{\\\\\\\"path\\\\\\\":\\\\\\\"b\\\\\\\"}\\\"\"}}]}}]}" },
+        .{ "", chunk ++ "{\"tool_calls\":[{\"index\":1,\"id\":\"call_str\",\"function\":{\"name\":\"read\",\"arguments\":\"\\\"just a string\\\"\"}}]}}]}" },
+        .{ "", chunk ++ "{},\"finish_reason\":\"tool_calls\"}]}" },
+        .{ "", "[DONE]" },
+    });
+    const dc = dbl.contentItems();
+    try expectStr("b", json.str(json.get(dc[0], "input").?, "path"));
+    try testing.expect(dbl.invalid_inputs.get("call_dbl") == null);
+    try testing.expect(dbl.invalid_inputs.get("call_str") != null);
 }
 
 test "gemini stream" {

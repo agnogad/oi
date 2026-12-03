@@ -110,12 +110,30 @@ pub fn resolve(k: *Kernel, name: []const u8, who: Kernel.SessionRef) Resolved {
 }
 
 /// Starts a tool call; `cont` receives Result{ok=true, text={"content":..,"is_error":..}}.
-/// before_tool hooks run first (they may deny or rewrite the input); the
+/// Schema-guided coercion runs first so before_tool hooks, the capability gate,
+/// approval diffs, and tool execution all see the coerced input.
+/// before_tool hooks run next (they may deny or rewrite the input); the
 /// capability gate always runs afterwards on whatever input survives.
 /// `name`, `input` and `dc` strings must stay valid until `cont` runs.
-pub fn start(k: *Kernel, dc: Ctx, name: []const u8, input: json.Value, cont: Cont) void {
+pub fn start(k: *Kernel, dc: Ctx, name: []const u8, input_in: json.Value, cont_in: Cont) void {
     // held until `finish`: the call may outlive whoever started it
     dc.scope.retain();
+    var input = input_in;
+    var cont = cont_in;
+    if (input == .object and input.object.count() > 0) {
+        var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        if (toolSchema(k, sa, name, .of(dc.scope))) |schema| {
+            const coerced = coerceInput(sa, schema, input) catch Coerced{ .value = input, .changed = false };
+            if (coerced.changed) {
+                if (Owned.create(k, coerced.value, cont)) |owned| {
+                    input = owned.input;
+                    cont = .init(owned, Owned.done);
+                } else |_| {}
+            }
+        }
+    }
     if (hooks.any(k, .before_tool)) {
         const st = k.gpa.create(Before) catch return startGated(k, dc, name, input, cont, "out of memory");
         st.* = .{ .dc = dc, .name = name, .input = input, .cont = cont };
@@ -679,4 +697,612 @@ fn deliver(p: *Pending, k: *Kernel) void {
     k.gpa.destroy(p);
     s.release();
     cont.run(k, .success(out.items));
+}
+
+// ---- schema-guided input coercion -------------------------------------------------
+// Some OpenAI-compatible and open-weight models emit nested object / array
+// (and occasionally boolean / numeric) parameters as JSON-encoded strings
+// inside an otherwise valid top-level tool-call object. Walk the tool's
+// input_schema and parse such strings when the schema expects that non-string
+// type and does not accept a string.
+
+const max_coerce_depth = 16;
+
+pub const Coerced = struct {
+    value: json.Value,
+    changed: bool = false,
+};
+
+/// The `input_schema` JSON object for `name`, or null when the tool is
+/// unknown or has no cached schema.
+pub fn toolSchema(k: *Kernel, a: Allocator, name: []const u8, who: Kernel.SessionRef) ?json.Value {
+    const eql = std.mem.eql;
+    if (eql(u8, name, "read") or eql(u8, name, "write") or eql(u8, name, "edit") or eql(u8, name, "bash")) {
+        const list = json.parseOrNull(a, tools.schema) orelse return null;
+        for (json.items(list)) |t| {
+            if (eql(u8, json.str(t, "name"), name)) return schemaObj(json.get(t, "input_schema"));
+        }
+        return null;
+    }
+    if (eql(u8, name, "grep")) return toolDefSchema(a, search.grep_schema);
+    if (eql(u8, name, "glob")) return toolDefSchema(a, search.glob_schema);
+    for (deferred_core) |d| {
+        if (eql(u8, d.name, name)) return toolDefSchema(a, d.schema);
+    }
+    if (eql(u8, name, subagent.tool_name)) {
+        const def = subagent.toolSchema(k, a) catch return null;
+        return schemaObj(json.get(def, "input_schema"));
+    }
+    if (k.ext) |e| {
+        if (e.vtable.tool_schema(e.ptr, a, name, who)) |s| return schemaObj(s);
+    }
+    return null;
+}
+
+fn schemaObj(v: ?json.Value) ?json.Value {
+    const s = v orelse return null;
+    return if (s == .object) s else null;
+}
+
+fn toolDefSchema(a: Allocator, raw: []const u8) ?json.Value {
+    const def = json.parseOrNull(a, raw) orelse return null;
+    return schemaObj(json.get(def, "input_schema"));
+}
+
+/// Coerces stringified JSON parameters in `input` according to `schema`
+/// (a tool's `input_schema`). Never mutates `input`; returns `changed = false`
+/// with the original value when nothing needed coercion.
+pub fn coerceInput(a: Allocator, schema: json.Value, input: json.Value) Allocator.Error!Coerced {
+    if (schema != .object or input != .object) return .{ .value = input, .changed = false };
+    return coerceChildren(a, schema, schema, input, 0);
+}
+
+const Expected = struct {
+    string: bool = false,
+    object: bool = false,
+    array: bool = false,
+    boolean: bool = false,
+    integer: bool = false,
+    number: bool = false,
+    any: bool = false,
+
+    fn merge(e: *Expected, other: Expected) void {
+        e.string = e.string or other.string;
+        e.object = e.object or other.object;
+        e.array = e.array or other.array;
+        e.boolean = e.boolean or other.boolean;
+        e.integer = e.integer or other.integer;
+        e.number = e.number or other.number;
+        e.any = e.any or other.any;
+    }
+
+    fn addTypeName(e: *Expected, name: []const u8) bool {
+        const eql = std.mem.eql;
+        if (eql(u8, name, "string")) {
+            e.string = true;
+        } else if (eql(u8, name, "object")) {
+            e.object = true;
+        } else if (eql(u8, name, "array")) {
+            e.array = true;
+        } else if (eql(u8, name, "boolean")) {
+            e.boolean = true;
+        } else if (eql(u8, name, "integer")) {
+            e.integer = true;
+        } else if (eql(u8, name, "number")) {
+            e.number = true;
+        } else if (eql(u8, name, "null")) {
+            // valid null, not a string coercion target
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    fn canCoerceString(e: Expected) bool {
+        if (e.string or e.any) return false;
+        return e.object or e.array or e.boolean or e.integer or e.number;
+    }
+
+    fn matches(e: Expected, v: json.Value) bool {
+        return switch (v) {
+            .object => e.object,
+            .array => e.array,
+            .bool => e.boolean,
+            .integer => e.integer or e.number,
+            .float => e.number,
+            else => false,
+        };
+    }
+};
+
+/// Resolves a local JSON Pointer `$ref` (e.g. `#/$defs/Filter`) against `root`.
+fn resolveRef(root: json.Value, ref: []const u8) ?json.Value {
+    if (!std.mem.startsWith(u8, ref, "#/")) return null;
+    var cur = root;
+    var it = std.mem.splitScalar(u8, ref[2..], '/');
+    while (it.next()) |seg| {
+        var buf: [256]u8 = undefined;
+        const key = unescapePointer(seg, &buf) orelse return null;
+        cur = switch (cur) {
+            .object => |o| o.get(key) orelse return null,
+            .array => |arr| blk: {
+                const idx = std.fmt.parseInt(usize, key, 10) catch return null;
+                break :blk if (idx < arr.items.len) arr.items[idx] else return null;
+            },
+            else => return null,
+        };
+    }
+    return cur;
+}
+
+fn unescapePointer(seg: []const u8, buf: []u8) ?[]const u8 {
+    if (std.mem.findScalar(u8, seg, '~') == null) return seg;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < seg.len) {
+        if (n >= buf.len) return null;
+        if (seg[i] == '~' and i + 1 < seg.len) {
+            if (seg[i + 1] == '1') {
+                buf[n] = '/';
+                n += 1;
+                i += 2;
+                continue;
+            } else if (seg[i + 1] == '0') {
+                buf[n] = '~';
+                n += 1;
+                i += 2;
+                continue;
+            }
+        }
+        buf[n] = seg[i];
+        n += 1;
+        i += 1;
+    }
+    return buf[0..n];
+}
+
+/// Follows local `$ref` chains (bounded against cycles). Returns null on a broken or cyclic ref.
+fn derefSchema(root: json.Value, schema_in: json.Value) ?json.Value {
+    var cur = schema_in;
+    var hops: usize = 0;
+    while (hops < 8) : (hops += 1) {
+        if (cur != .object) return cur;
+        const ref = json.str(cur, "$ref");
+        if (ref.len == 0) return cur;
+        cur = resolveRef(root, ref) orelse return null;
+    }
+    return null;
+}
+
+fn expectedTypes(root: json.Value, schema_in: json.Value, depth: usize) Expected {
+    if (depth >= max_coerce_depth) return .{ .any = true };
+    const schema = derefSchema(root, schema_in) orelse return .{ .any = true };
+    if (schema != .object) return .{ .any = true };
+
+    var exp: Expected = .{};
+    // Explicit `type` constrains the JSON type directly (sibling combinators
+    // can only narrow it, never widen it to accept strings).
+    if (json.get(schema, "type")) |tv| {
+        switch (tv) {
+            .string => |s| {
+                if (!exp.addTypeName(s)) exp.any = true;
+                return exp;
+            },
+            .array => |arr| {
+                if (arr.items.len == 0) return .{ .any = true };
+                for (arr.items) |item| {
+                    if (json.asStr(item)) |s| {
+                        if (!exp.addTypeName(s)) exp.any = true;
+                    } else {
+                        exp.any = true;
+                    }
+                }
+                return exp;
+            },
+            else => return .{ .any = true },
+        }
+    }
+
+    var constrained = false;
+    if (json.get(schema, "const")) |cv| {
+        constrained = true;
+        if (cv == .string) exp.string = true;
+    }
+    if (json.get(schema, "enum")) |ev| if (ev == .array and ev.array.items.len > 0) {
+        constrained = true;
+        for (ev.array.items) |item| if (item == .string) {
+            exp.string = true;
+        };
+    };
+
+    inline for (.{ "anyOf", "oneOf" }) |key| {
+        if (json.get(schema, key)) |uv| if (uv == .array and uv.array.items.len > 0) {
+            constrained = true;
+            for (uv.array.items) |branch| exp.merge(expectedTypes(root, branch, depth + 1));
+        };
+    }
+
+    if (json.get(schema, "allOf")) |av| if (av == .array and av.array.items.len > 0) {
+        var any_constrained = false;
+        for (av.array.items) |branch| {
+            const b = expectedTypes(root, branch, depth + 1);
+            if (!b.any) {
+                any_constrained = true;
+                exp.merge(b);
+            } else if (b.string) {
+                exp.string = true;
+            }
+        }
+        if (any_constrained) constrained = true;
+    };
+
+    if (!constrained) {
+        if (json.get(schema, "properties")) |pv| if (pv == .object) {
+            exp.object = true;
+            constrained = true;
+        };
+        if (json.get(schema, "additionalProperties")) |ap| if (ap == .object) {
+            exp.object = true;
+            constrained = true;
+        };
+        if (json.get(schema, "items")) |iv| if (iv == .object or iv == .array) {
+            exp.array = true;
+            constrained = true;
+        };
+        if (json.get(schema, "prefixItems")) |pv| if (pv == .array) {
+            exp.array = true;
+            constrained = true;
+        };
+    }
+
+    if (!constrained) exp.any = true;
+    return exp;
+}
+
+fn tryParseCoerced(a: Allocator, raw: []const u8, exp: Expected) ?json.Value {
+    const s = util.trimSpace(raw);
+    if (s.len == 0) return null;
+    if (exp.boolean) {
+        if (std.mem.eql(u8, s, "true")) return .{ .bool = true };
+        if (std.mem.eql(u8, s, "false")) return .{ .bool = false };
+    }
+    const plausible = (exp.object and s.len >= 2 and s[0] == '{' and s[s.len - 1] == '}') or
+        (exp.array and s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') or
+        ((exp.integer or exp.number) and (s[0] == '-' or std.ascii.isDigit(s[0])));
+    if (!plausible) return null;
+    const parsed = json.parseOrNull(a, s) orelse return null;
+    return if (exp.matches(parsed)) parsed else null;
+}
+
+fn coerceValue(a: Allocator, root: json.Value, schema: json.Value, val: json.Value, depth: usize) Allocator.Error!Coerced {
+    if (depth >= max_coerce_depth) return .{ .value = val, .changed = false };
+    var cur = val;
+    var changed = false;
+    if (cur == .string) {
+        const exp = expectedTypes(root, schema, depth);
+        if (exp.canCoerceString()) {
+            if (tryParseCoerced(a, cur.string, exp)) |parsed| {
+                cur = parsed;
+                changed = true;
+            }
+        }
+    }
+    if (cur == .object or cur == .array) {
+        const sub = try coerceChildren(a, root, schema, cur, depth);
+        if (sub.changed) {
+            cur = sub.value;
+            changed = true;
+        }
+    }
+    return .{ .value = cur, .changed = changed };
+}
+
+fn coerceChildren(a: Allocator, root: json.Value, schema_in: json.Value, val: json.Value, depth: usize) Allocator.Error!Coerced {
+    if (depth >= max_coerce_depth) return .{ .value = val, .changed = false };
+    const schema = derefSchema(root, schema_in) orelse return .{ .value = val, .changed = false };
+    if (schema != .object) return .{ .value = val, .changed = false };
+
+    var cur = val;
+    var changed = false;
+
+    switch (cur) {
+        .object => |o| {
+            const props = if (json.get(schema, "properties")) |p| (if (p == .object) p else null) else null;
+            const add_props = if (json.get(schema, "additionalProperties")) |ap| (if (ap == .object) ap else null) else null;
+            if (props != null or add_props != null) {
+                const keys = o.keys();
+                const vals = o.values();
+                var out: ?json.ObjectMap = null;
+                for (keys, vals, 0..) |key, v, idx| {
+                    const prop_schema = (if (props) |p| p.object.get(key) else null) orelse add_props orelse continue;
+                    const sub = try coerceValue(a, root, prop_schema, v, depth + 1);
+                    if (sub.changed) {
+                        if (out == null) out = try o.clone(a);
+                        out.?.values()[idx] = sub.value;
+                    }
+                }
+                if (out) |obj| {
+                    cur = .{ .object = obj };
+                    changed = true;
+                }
+            }
+        },
+        .array => |xs| {
+            const prefix = if (json.get(schema, "prefixItems")) |p| (if (p == .array) p.array.items else null) else null;
+            const items = json.get(schema, "items");
+            if (prefix != null or items != null) {
+                var out: ?json.Array = null;
+                for (xs.items, 0..) |elem, i| {
+                    const item_schema: ?json.Value = blk: {
+                        if (prefix) |ps| if (i < ps.len) break :blk ps[i];
+                        if (items) |it| switch (it) {
+                            .object => break :blk it,
+                            .array => |ta| break :blk if (i < ta.items.len) ta.items[i] else null,
+                            else => break :blk null,
+                        };
+                        break :blk null;
+                    };
+                    const is = item_schema orelse continue;
+                    const sub = try coerceValue(a, root, is, elem, depth + 1);
+                    if (sub.changed) {
+                        if (out == null) {
+                            var cloned = try json.Array.initCapacity(a, xs.items.len);
+                            cloned.appendSliceAssumeCapacity(xs.items);
+                            out = cloned;
+                        }
+                        out.?.items[i] = sub.value;
+                    }
+                }
+                if (out) |arr| {
+                    cur = .{ .array = arr };
+                    changed = true;
+                }
+            }
+        },
+        else => return .{ .value = cur, .changed = false },
+    }
+
+    if (json.get(schema, "allOf")) |av| if (av == .array) {
+        for (av.array.items) |branch| {
+            const sub = try coerceChildren(a, root, branch, cur, depth + 1);
+            if (sub.changed) {
+                cur = sub.value;
+                changed = true;
+            }
+        }
+    };
+
+    inline for (.{ "anyOf", "oneOf" }) |key| {
+        if (json.get(schema, key)) |uv| if (uv == .array) {
+            var match: ?json.Value = null;
+            var count: usize = 0;
+            for (uv.array.items) |branch| {
+                const exp = expectedTypes(root, branch, depth + 1);
+                const compatible = switch (cur) {
+                    .object => exp.object,
+                    .array => exp.array,
+                    else => false,
+                };
+                if (compatible) {
+                    match = branch;
+                    count += 1;
+                }
+            }
+            if (count == 1) {
+                const sub = try coerceChildren(a, root, match.?, cur, depth + 1);
+                if (sub.changed) {
+                    cur = sub.value;
+                    changed = true;
+                }
+            }
+        };
+    }
+
+    return .{ .value = cur, .changed = changed };
+}
+
+test "coerceInput: stringified array and scalars on bash schema" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const list = try json.parse(a, tools.schema);
+    const bash_schema = json.get(json.items(list)[3], "input_schema").?;
+
+    const input = try json.parse(a,
+        \\{"command":"echo '[\"/tmp/not-touched\"]'","write_paths":"[\"/tmp/out\",\"/var/tmp\"]","run_in_background":"true","timeout_ms":"5000"}
+    );
+    const res = try coerceInput(a, bash_schema, input);
+    try std.testing.expect(res.changed);
+    // Original input is never mutated in place
+    try std.testing.expect(json.get(input, "write_paths").? == .string);
+    // command (string) is preserved verbatim even though it contains JSON-like brackets
+    try std.testing.expectEqualStrings("echo '[\"/tmp/not-touched\"]'", json.str(res.value, "command"));
+    // write_paths coerced to array of strings
+    const wp = json.arr(res.value, "write_paths");
+    try std.testing.expectEqual(@as(usize, 2), wp.len);
+    try std.testing.expectEqualStrings("/tmp/out", json.asStr(wp[0]).?);
+    try std.testing.expectEqualStrings("/var/tmp", json.asStr(wp[1]).?);
+    try std.testing.expect(json.boolean(res.value, "run_in_background"));
+    try std.testing.expectEqual(@as(i64, 5000), json.int(res.value, "timeout_ms"));
+}
+
+test "coerceInput: preserves legitimate string fields containing JSON" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const list = try json.parse(a, tools.schema);
+    const write_schema = json.get(json.items(list)[1], "input_schema").?;
+    const edit_schema = json.get(json.items(list)[2], "input_schema").?;
+    const bash_schema = json.get(json.items(list)[3], "input_schema").?;
+
+    const w_in = try json.parse(a, "{\"path\":\"cfg.json\",\"content\":\"{\\\"a\\\":[1,2],\\\"ok\\\":true}\"}");
+    const w_res = try coerceInput(a, write_schema, w_in);
+    try std.testing.expect(!w_res.changed);
+    try std.testing.expectEqualStrings("{\"a\":[1,2],\"ok\":true}", json.str(w_res.value, "content"));
+
+    const e_in = try json.parse(a, "{\"path\":\"cfg.json\",\"old_string\":\"[1, 2]\",\"new_string\":\"{\\\"x\\\":1}\"}");
+    const e_res = try coerceInput(a, edit_schema, e_in);
+    try std.testing.expect(!e_res.changed);
+    try std.testing.expectEqualStrings("[1, 2]", json.str(e_res.value, "old_string"));
+    try std.testing.expectEqualStrings("{\"x\":1}", json.str(e_res.value, "new_string"));
+
+    const b_in = try json.parse(a, "{\"command\":\"{\\\"not\\\":\\\"an object\\\"}\"}");
+    const b_res = try coerceInput(a, bash_schema, b_in);
+    try std.testing.expect(!b_res.changed);
+    try std.testing.expectEqualStrings("{\"not\":\"an object\"}", json.str(b_res.value, "command"));
+}
+
+test "coerceInput: nested objects, object-in-array, additionalProperties, and $ref" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try json.parse(a,
+        \\{
+        \\  "type": "object",
+        \\  "$defs": {
+        \\    "Filter": {
+        \\      "type": "object",
+        \\      "properties": {
+        \\        "status": {"type": "string"},
+        \\        "tags": {"type": "array", "items": {"type": "string"}},
+        \\        "limit": {"type": "integer"}
+        \\      }
+        \\    }
+        \\  },
+        \\  "properties": {
+        \\    "filter": {"$ref": "#/$defs/Filter"},
+        \\    "items": {
+        \\      "type": "array",
+        \\      "items": {
+        \\        "type": "object",
+        \\        "properties": {
+        \\          "meta": {"type": "object"},
+        \\          "scores": {"type": "array", "items": {"type": "number"}}
+        \\        }
+        \\      }
+        \\    },
+        \\    "groups": {
+        \\      "type": "object",
+        \\      "additionalProperties": {"type": "array", "items": {"type": "string"}}
+        \\    }
+        \\  }
+        \\}
+    );
+
+    const input = try json.parse(a,
+        \\{
+        \\  "filter": "{\"status\":\"open\",\"tags\":\"[\\\"bug\\\",\\\"p0\\\"]\",\"limit\":\"25\"}",
+        \\  "items": "[{\"meta\":\"{\\\"k\\\":1}\",\"scores\":\"[1, 2.5]\"}]",
+        \\  "groups": "{\"eng\":\"[\\\"alice\\\",\\\"bob\\\"]\"}"
+        \\}
+    );
+    const res = try coerceInput(a, schema, input);
+    try std.testing.expect(res.changed);
+
+    const filter = json.get(res.value, "filter").?;
+    try std.testing.expect(filter == .object);
+    try std.testing.expectEqualStrings("open", json.str(filter, "status"));
+    try std.testing.expectEqual(@as(usize, 2), json.arr(filter, "tags").len);
+    try std.testing.expectEqualStrings("bug", json.asStr(json.arr(filter, "tags")[0]).?);
+    try std.testing.expectEqual(@as(i64, 25), json.int(filter, "limit"));
+
+    const items = json.arr(res.value, "items");
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try std.testing.expectEqual(@as(i64, 1), json.int(json.get(items[0], "meta").?, "k"));
+    const scores = json.arr(items[0], "scores");
+    try std.testing.expectEqual(@as(usize, 2), scores.len);
+    try std.testing.expectEqual(@as(f64, 2.5), scores[1].float);
+
+    const groups = json.get(res.value, "groups").?;
+    try std.testing.expectEqual(@as(usize, 2), json.arr(groups, "eng").len);
+
+    // Already-array containing stringified object elements
+    const arr_in = try json.parse(a, "{\"items\":[\"{\\\"meta\\\":\\\"{\\\\\\\"nested\\\\\\\":true}\\\"}\"]}");
+    const arr_res = try coerceInput(a, schema, arr_in);
+    try std.testing.expect(arr_res.changed);
+    try std.testing.expect(json.boolean(json.get(json.arr(arr_res.value, "items")[0], "meta").?, "nested"));
+}
+
+test "coerceInput: union types, anyOf, oneOf, allOf, and string-accepting unions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try json.parse(a,
+        \\{
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "nullable_obj": {"type": ["object", "null"], "properties": {"ids": {"type": "array"}}},
+        \\    "anyof_obj": {"anyOf": [{"type": "object", "properties": {"n": {"type": "integer"}}}, {"type": "null"}]},
+        \\    "oneof_arr": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
+        \\    "allof_obj": {"allOf": [{"type": "object"}, {"description": "extra metadata"}]},
+        \\    "str_or_obj": {"type": ["object", "string"]},
+        \\    "anyof_str": {"anyOf": [{"type": "object"}, {"type": "string"}]},
+        \\    "anyof_untyped": {"anyOf": [{"type": "object"}, {}]},
+        \\    "untyped": {}
+        \\  }
+        \\}
+    );
+
+    const input = try json.parse(a,
+        \\{
+        \\  "nullable_obj": "{\"ids\":\"[1,2]\"}",
+        \\  "anyof_obj": "{\"n\":\"7\"}",
+        \\  "oneof_arr": "[\"a\",\"b\"]",
+        \\  "allof_obj": "{\"ok\":true}",
+        \\  "str_or_obj": "{\"keep\":\"string\"}",
+        \\  "anyof_str": "{\"keep\":\"string\"}",
+        \\  "anyof_untyped": "{\"keep\":\"string\"}",
+        \\  "untyped": "{\"keep\":\"string\"}"
+        \\}
+    );
+    const res = try coerceInput(a, schema, input);
+    try std.testing.expect(res.changed);
+
+    try std.testing.expectEqual(@as(usize, 2), json.arr(json.get(res.value, "nullable_obj").?, "ids").len);
+    try std.testing.expectEqual(@as(i64, 7), json.int(json.get(res.value, "anyof_obj").?, "n"));
+    try std.testing.expectEqual(@as(usize, 2), json.arr(res.value, "oneof_arr").len);
+    try std.testing.expect(json.boolean(json.get(res.value, "allof_obj").?, "ok"));
+    // Anything accepting string or unconstrained stays a string
+    try std.testing.expect(json.get(res.value, "str_or_obj").? == .string);
+    try std.testing.expect(json.get(res.value, "anyof_str").? == .string);
+    try std.testing.expect(json.get(res.value, "anyof_untyped").? == .string);
+    try std.testing.expect(json.get(res.value, "untyped").? == .string);
+}
+
+test "coerceInput: malformed JSON, wrong kind, and cyclic refs stay untouched" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = try json.parse(a,
+        \\{
+        \\  "type": "object",
+        \\  "$defs": {
+        \\    "Loop": {"$ref": "#/$defs/Loop"}
+        \\  },
+        \\  "properties": {
+        \\    "obj": {"type": "object"},
+        \\    "arr": {"type": "array"},
+        \\    "flag": {"type": "boolean"},
+        \\    "count": {"type": "integer"},
+        \\    "cycle": {"$ref": "#/$defs/Loop"}
+        \\  }
+        \\}
+    );
+
+    const input = try json.parse(a,
+        \\{
+        \\  "obj": "{not valid json}",
+        \\  "arr": "{\"wrong\":\"kind\"}",
+        \\  "flag": "yes",
+        \\  "count": "3.14",
+        \\  "cycle": "{\"a\":1}"
+        \\}
+    );
+    const res = try coerceInput(a, schema, input);
+    try std.testing.expect(!res.changed);
+    try std.testing.expectEqualStrings("{not valid json}", json.str(res.value, "obj"));
+    try std.testing.expectEqualStrings("{\"wrong\":\"kind\"}", json.str(res.value, "arr"));
+    try std.testing.expectEqualStrings("yes", json.str(res.value, "flag"));
+    try std.testing.expectEqualStrings("3.14", json.str(res.value, "count"));
+    try std.testing.expectEqualStrings("{\"a\":1}", json.str(res.value, "cycle"));
 }

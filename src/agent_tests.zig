@@ -374,3 +374,42 @@ test "approvals are asynchronous: other agents keep running while one asks" {
     const got = try t.tmp.dir.readFile(k.io, "out.txt", &buf);
     try testing.expectEqualStrings("x", got);
 }
+
+test "dispatch coerces stringified tool parameters before gate.check" {
+    var t: TestKernel = undefined;
+    try t.init(
+        \\{"tool":"bash","input":{"command":"echo hi","write_paths":"[\"/\"]"}}
+        \\{"tool":"write","input":{"path":"data.json","content":"{\"keep\":\"string\"}"}}
+        \\{"tool":"agent","input":{"task":"summarize","output_schema":"{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}"}}
+        \\{"agent":"general","text":"{\"ok\":true}"}
+        \\{"text":"done"}
+    , .{ .mode = .yolo });
+    defer t.deinit();
+    const k = t.k;
+    const sid = try k.newSession(t.a());
+    const res = agent.prompt(k, t.a(), sid, "go");
+    try testing.expectEqualStrings("end_turn", res.stop_reason);
+
+    const results = try t.payloads(sid, "tool_result");
+    try testing.expectEqual(@as(usize, 3), results.len);
+    // 1) bash write_paths "/" was coerced from a JSON string to an array BEFORE gate.check,
+    //    so gate.check caught and denied it as covering a guarded root.
+    const r0 = try json.parse(t.a(), results[0]);
+    try testing.expect(json.boolean(r0, "is_error"));
+    try testing.expect(std.mem.find(u8, json.str(r0, "content"), "write_paths") != null);
+    // 2) write.content remained an unaltered JSON string.
+    const r1 = try json.parse(t.a(), results[1]);
+    try testing.expect(!json.boolean(r1, "is_error"));
+    var buf: [64]u8 = undefined;
+    const written = try t.tmp.dir.readFile(k.io, "data.json", &buf);
+    try testing.expectEqualStrings("{\"keep\":\"string\"}", written);
+    // 3) agent.output_schema was coerced from a JSON string to an object, not double-encoded.
+    const r2 = try json.parse(t.a(), results[2]);
+    try testing.expect(!json.boolean(r2, "is_error"));
+    const children = try k.store.children(t.a(), sid);
+    try testing.expectEqual(@as(usize, 1), children.len);
+    const agent_schema = dispatch.toolSchema(k, t.a(), "agent", .{}).?;
+    const agent_coerced = try dispatch.coerceInput(t.a(), agent_schema, try json.parse(t.a(), "{\"task\":\"t\",\"output_schema\":\"{\\\"type\\\":\\\"object\\\"}\"}"));
+    try testing.expect(agent_coerced.changed);
+    try testing.expect(json.get(agent_coerced.value, "output_schema").? == .object);
+}

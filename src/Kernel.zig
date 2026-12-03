@@ -344,6 +344,8 @@ pub const Extension = struct {
     pub const VTable = struct {
         /// Plugin and MCP tool lookup for a session.
         resolve: *const fn (ptr: *anyopaque, name: []const u8, who: SessionRef) ?dispatch.Resolved,
+        /// The `input_schema` JSON object for a meta, plugin or MCP tool, or null when unknown.
+        tool_schema: *const fn (ptr: *anyopaque, arena: Allocator, name: []const u8, who: SessionRef) ?json.Value,
         /// Runs a meta, plugin or MCP tool; `cont` receives the dispatch result.
         start: *const fn (ptr: *anyopaque, dc: dispatch.Ctx, tool: dispatch.Resolved, input: json.Value, cont: Cont) void,
         /// True when a plugin registered a hook for this event (hooks.zig).

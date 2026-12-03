@@ -183,7 +183,11 @@ pub const Call = struct {
     /// tool error, and the block gets an empty object.
     pub fn parseToolInput(c: *Call, id: []const u8, raw: []const u8) json.Value {
         if (util.trimSpace(raw).len == 0) return json.emptyObject();
-        if (json.parseOrNull(c.a, raw)) |v| if (v == .object) return v;
+        if (json.parseOrNull(c.a, raw)) |v| {
+            if (v == .object) return v;
+            // Some OpenAI-compatible gateways double-encode the whole arguments object as a JSON string.
+            if (v == .string) if (json.parseOrNull(c.a, v.string)) |inner| if (inner == .object) return inner;
+        }
         c.res.invalid_inputs.put(c.a, c.a.dupe(u8, id) catch id, c.a.dupe(u8, raw) catch raw) catch {};
         return json.emptyObject();
     }
