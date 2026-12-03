@@ -44,6 +44,6 @@ Other recoveries in the loop:
 
 ## Web
 
-`web_fetch` and `web_search` are off with `network: false` or `--no-net`. `web_fetch` refuses local and private addresses unless a `web_fetch(domain:...)` rule allows the host.
+`web_fetch` and `web_search` are off with `network: false` or `--no-net`. `web_fetch` refuses local and private addresses unless a `web_fetch(domain:...)` rule allows the host. Behind a fake-IP / TUN proxy (Mihomo, Clash, Surge, Tailscale), set `"web_fetch": { "allow_private_dns": true }` in `~/.config/oi/config.json` (or `~/.config/oi/projects.json`) to allow DNS-resolved private IPs while still blocking literal local, private, and cloud-metadata hosts/IPs.
 
 `web_search` uses the `web_search` backend from config, otherwise the first of `BRAVE_API_KEY`, `TAVILY_API_KEY` or `EXA_API_KEY` that is set, otherwise DuckDuckGo.

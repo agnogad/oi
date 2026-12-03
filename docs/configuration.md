@@ -44,6 +44,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `budget_usd` | stop a turn once its estimated cost passes this | none |
 | `permissions` | allow, ask and deny rules; see [Permission rules](permissions.md#permission-rules) | |
 | `hooks` | shell commands run during the loop; see [Hooks](hooks.md) | |
+| `web_fetch` | `{"allow_private_dns": true \| false}`: allow hostnames whose DNS resolves to a private IP (for fake-IP / TUN proxies such as Mihomo, Clash, Surge, or Tailscale); literal local, private, and cloud-metadata hosts/IPs stay refused. Read only from your own config | `allow_private_dns: false` |
 | `web_search` | `{"provider": "brave" \| "tavily" \| "exa" \| "searxng" \| "duckduckgo", "url", "api_key"}` | auto |
 
 Picking a model, effort, fast mode or permission mode in the UI saves it to config. It goes to `.oi/config.json` if that file already sets the key, otherwise to your user config.

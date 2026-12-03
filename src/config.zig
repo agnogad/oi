@@ -143,6 +143,8 @@ pub const Config = struct {
     permissions: rules.Set = .{},
     /// Shell hooks (hooks.zig), all files combined, in file order.
     hooks: std.ArrayList(HookSpec) = .empty,
+    /// `web_fetch` settings (only honored from the user's own config files).
+    web_fetch: web.FetchConfig = .{},
     web_search: web.SearchConfig = .{},
 };
 
@@ -315,6 +317,11 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
     }
     if (json.get(v, "hooks")) |hv| try applyHooks(cfg, arena, hv, trusted, diag);
     if (json.get(v, "plugins")) |pv| try applyPlugins(cfg, arena, pv, trusted, diag);
+    if (json.get(v, "web_fetch")) |wv| {
+        // a repository can't relax private-IP DNS checks for itself
+        web.applyFetchConfig(&cfg.web_fetch, wv, trusted) catch
+            return diag.set("web_fetch must be {{\"allow_private_dns\": true|false}}", .{});
+    }
     if (json.get(v, "web_search")) |wv| {
         cfg.web_search = web.parseSearchConfig(wv) catch
             return diag.set("web_search must be {{\"provider\": brave|tavily|exa|searxng|duckduckgo, \"url\", \"api_key\": {{\"env\"|\"keychain\": ...}}}} (searxng needs url)", .{});
@@ -595,4 +602,90 @@ test "plugin settings merge across files; only trusted files grant hosts" {
     try std.testing.expect(pluginSettings(&cfg, "gh").?.secret("other") == null);
     try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"plugins\":{\"gh\":{\"secrets\":{\"token\":\"ghp_plaintext\"}}}}"), &diag));
     try std.testing.expect(std.mem.find(u8, diag.message(), "plaintext secrets are not allowed") != null);
+}
+
+test "web_fetch.allow_private_dns is only honored from trusted config" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+    var diag: Diagnostic = .{};
+
+    try std.testing.expect(!cfg.web_fetch.allow_private_dns);
+
+    // Untrusted repository config cannot enable allow_private_dns.
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"web_fetch\":{\"allow_private_dns\":true}}"), false, &diag);
+    try std.testing.expect(!cfg.web_fetch.allow_private_dns);
+
+    // Trusted user config can enable it.
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"web_fetch\":{\"allow_private_dns\":true}}"), true, &diag);
+    try std.testing.expect(cfg.web_fetch.allow_private_dns);
+
+    // Untrusted repository config cannot overwrite a trusted setting either.
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"web_fetch\":{\"allow_private_dns\":false}}"), false, &diag);
+    try std.testing.expect(cfg.web_fetch.allow_private_dns);
+
+    // Empty trusted web_fetch object keeps existing value.
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"web_fetch\":{}}"), true, &diag);
+    try std.testing.expect(cfg.web_fetch.allow_private_dns);
+
+    // Later trusted config (e.g. projects.json) can explicitly turn it off.
+    try applyJsonFrom(&cfg, a, try json.parse(a, "{\"web_fetch\":{\"allow_private_dns\":false}}"), true, &diag);
+    try std.testing.expect(!cfg.web_fetch.allow_private_dns);
+
+    // Schema validation errors clearly on invalid types.
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"web_fetch\":true}"), &diag));
+    try std.testing.expectEqualStrings("web_fetch must be {\"allow_private_dns\": true|false}", diag.message());
+    try std.testing.expectError(error.InvalidConfig, applyJsonFrom(&cfg, a, try json.parse(a, "{\"web_fetch\":{\"allow_private_dns\":\"yes\"}}"), false, &diag));
+    try std.testing.expectEqualStrings("web_fetch must be {\"allow_private_dns\": true|false}", diag.message());
+}
+
+test "load honors web_fetch.allow_private_dns from user config and projects.json, never .oi/config.json" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const xdg = try util.join(a, &.{ root, "xdg" });
+    const proj = try util.join(a, &.{ root, "proj" });
+    try tmp.dir.createDirPath(io, "xdg/oi");
+    try tmp.dir.createDirPath(io, "proj/.oi");
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("XDG_CONFIG_HOME", xdg);
+    try env.put("HOME", root);
+
+    // 1. Only untrusted .oi/config.json enables it -> ignored.
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.oi/config.json", .data = "{\"web_fetch\":{\"allow_private_dns\":true}}" });
+    var diag: Diagnostic = .{};
+    var cfg1: Config = .{ .cwd = proj, .data_dir = root, .db_path = ":memory:" };
+    try load(&cfg1, a, io, &env, &diag);
+    try std.testing.expect(!cfg1.web_fetch.allow_private_dns);
+
+    // 2. Trusted ~/.config/oi/config.json enables it; untrusted .oi/config.json cannot override it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/oi/config.json", .data = "{\"web_fetch\":{\"allow_private_dns\":true}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.oi/config.json", .data = "{\"web_fetch\":{\"allow_private_dns\":false}}" });
+    var cfg2: Config = .{ .cwd = proj, .data_dir = root, .db_path = ":memory:" };
+    try load(&cfg2, a, io, &env, &diag);
+    try std.testing.expect(cfg2.web_fetch.allow_private_dns);
+
+    // 3. Trusted ~/.config/oi/projects.json can override config.json per project.
+    const proj_off = try std.fmt.allocPrint(a, "{{{f}:{{\"web_fetch\":{{\"allow_private_dns\":false}}}}}}", .{json.fmtString(proj)});
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/oi/projects.json", .data = proj_off });
+    var cfg3: Config = .{ .cwd = proj, .data_dir = root, .db_path = ":memory:" };
+    try load(&cfg3, a, io, &env, &diag);
+    try std.testing.expect(!cfg3.web_fetch.allow_private_dns);
+
+    // 4. Trusted ~/.config/oi/projects.json can enable it per project when config.json leaves it default.
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/oi/config.json", .data = "{}" });
+    const proj_on = try std.fmt.allocPrint(a, "{{{f}:{{\"web_fetch\":{{\"allow_private_dns\":true}}}}}}", .{json.fmtString(proj)});
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/oi/projects.json", .data = proj_on });
+    var cfg4: Config = .{ .cwd = proj, .data_dir = root, .db_path = ":memory:" };
+    try load(&cfg4, a, io, &env, &diag);
+    try std.testing.expect(cfg4.web_fetch.allow_private_dns);
 }

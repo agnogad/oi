@@ -6,7 +6,10 @@
 //! web_fetch refuses loopback, private, link-local and metadata addresses
 //! (checked again at every redirect hop) unless a permission rule allows
 //! the host explicitly, converts HTML to Markdown, pages long documents,
-//! and returns images as images.
+//! and returns images as images. Trusted user config may set
+//! `web_fetch.allow_private_dns` to skip rejecting DNS-resolved private IPs
+//! (for fake-IP / TUN proxies) while still refusing literal local, private,
+//! and cloud-metadata hosts/IPs.
 //!
 //! web_search queries a configured backend: Brave, Tavily, Exa or a SearXNG
 //! instance (`web_search` in config, or BRAVE_API_KEY / TAVILY_API_KEY /
@@ -37,12 +40,35 @@ pub const search_schema =
 const default_chars = 40_000;
 const max_redirects = 5;
 
+/// `web_fetch` settings (trusted user config only).
+pub const FetchConfig = struct {
+    /// Allow hostnames whose DNS resolves to a private/non-public IP (for
+    /// fake-IP / TUN proxies such as Mihomo, Clash, Surge, or Tailscale).
+    /// Literal local/private IPs and special local/internal/metadata hostnames
+    /// remain refused unless allowed by a `web_fetch(domain:...)` rule.
+    allow_private_dns: bool = false,
+};
+
+/// Applies `web_fetch` config from a JSON object into `dst`. Only trusted user
+/// config files may change `allow_private_dns`; untrusted files are still
+/// schema-checked so invalid configs surface clearly.
+pub fn applyFetchConfig(dst: *FetchConfig, v: json.Value, trusted_cfg: bool) error{Invalid}!void {
+    if (v != .object) return error.Invalid;
+    if (json.get(v, "allow_private_dns")) |b| switch (b) {
+        .bool => |on| if (trusted_cfg) {
+            dst.allow_private_dns = on;
+        },
+        else => return error.Invalid,
+    };
+}
+
 /// What a web job may use (read-only kernel state, copied off the main thread).
 pub const Env = struct {
     k: *Kernel,
     cancel: *const Cancel,
     /// Hosts a permission rule allows explicitly (private addresses included).
     trusted_hosts: []const []const u8 = &.{},
+    fetch: FetchConfig = .{},
     search: SearchConfig = .{},
 };
 
@@ -93,21 +119,114 @@ fn privateIp(ip: Io.net.IpAddress) bool {
     }
 }
 
-/// True when `host` is, or resolves to, a non-public address.
-pub fn isPrivateHost(io: Io, host: []const u8) bool {
-    if (std.mem.eql(u8, host, "localhost") or std.mem.endsWith(u8, host, ".localhost") or
-        std.mem.endsWith(u8, host, ".local") or std.mem.endsWith(u8, host, ".internal") or
-        std.mem.eql(u8, host, "metadata.google.internal")) return true;
-    if (Io.net.IpAddress.parse(host, 0)) |ip| return privateIp(ip) else |_| {}
-    const name = Io.net.HostName.init(host) catch return true;
+pub const BlockKind = enum { none, literal, dns };
+
+fn isSpecialLocalHost(host: []const u8) bool {
+    const h = std.mem.trimEnd(u8, host, ".");
+    if (h.len == 0) return true;
+    return std.ascii.eqlIgnoreCase(h, "localhost") or
+        std.ascii.endsWithIgnoreCase(h, ".localhost") or
+        std.ascii.endsWithIgnoreCase(h, ".local") or
+        std.ascii.endsWithIgnoreCase(h, ".internal") or
+        std.ascii.eqlIgnoreCase(h, "metadata.google.internal") or
+        std.ascii.eqlIgnoreCase(h, "metadata.goog");
+}
+
+fn parseIp4Part(part: []const u8) ?u64 {
+    if (part.len == 0) return null;
+    var base: u64 = 10;
+    var digits = part;
+    if (part.len >= 2 and part[0] == '0' and (part[1] == 'x' or part[1] == 'X')) {
+        base = 16;
+        digits = part[2..];
+        if (digits.len == 0) return null;
+    } else if (part.len >= 2 and part[0] == '0') {
+        base = 8;
+        digits = part[1..];
+    }
+    var val: u64 = 0;
+    for (digits) |c| {
+        const d: u64 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        if (d >= base) return null;
+        val = val * base + d;
+        if (val > 0xffff_ffff) return null;
+    }
+    return val;
+}
+
+/// Parses inet_aton-style IPv4 literals (1 to 4 dot-separated decimal, octal,
+/// or hex parts such as `127.1`, `0177.0.0.1`, `0x7f000001`, `2130706433`).
+fn parseLegacyIp4(s: []const u8) ?[4]u8 {
+    if (s.len == 0) return null;
+    var parts: [4]u64 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '.');
+    while (it.next()) |part| {
+        if (n >= 4) return null;
+        parts[n] = parseIp4Part(part) orelse return null;
+        n += 1;
+    }
+    return switch (n) {
+        1 => .{ @truncate(parts[0] >> 24), @truncate(parts[0] >> 16), @truncate(parts[0] >> 8), @truncate(parts[0]) },
+        2 => if (parts[0] <= 0xff and parts[1] <= 0xff_ffff)
+            .{ @truncate(parts[0]), @truncate(parts[1] >> 16), @truncate(parts[1] >> 8), @truncate(parts[1]) }
+        else
+            null,
+        3 => if (parts[0] <= 0xff and parts[1] <= 0xff and parts[2] <= 0xffff)
+            .{ @truncate(parts[0]), @truncate(parts[1]), @truncate(parts[2] >> 8), @truncate(parts[2]) }
+        else
+            null,
+        4 => if (parts[0] <= 0xff and parts[1] <= 0xff and parts[2] <= 0xff and parts[3] <= 0xff)
+            .{ @truncate(parts[0]), @truncate(parts[1]), @truncate(parts[2]), @truncate(parts[3]) }
+        else
+            null,
+        else => null,
+    };
+}
+
+fn parseLiteralIp(host: []const u8) ?Io.net.IpAddress {
+    if (Io.net.IpAddress.parse(host, 0)) |ip| return ip else |_| {}
+    const h = std.mem.trimEnd(u8, host, ".");
+    if (parseLegacyIp4(h)) |b| return .{ .ip4 = .{ .bytes = b, .port = 0 } };
+    return null;
+}
+
+fn checkHostWithIps(host: []const u8, resolved_ips: []const Io.net.IpAddress, cfg: FetchConfig) BlockKind {
+    if (isSpecialLocalHost(host)) return .literal;
+    if (parseLiteralIp(host)) |ip| return if (privateIp(ip)) .literal else .none;
+    _ = Io.net.HostName.init(host) catch return .literal;
+    if (cfg.allow_private_dns) return .none;
+    for (resolved_ips) |ip| if (privateIp(ip)) return .dns;
+    return .none;
+}
+
+/// Classifies whether `host` must be refused for `web_fetch`.
+/// When `cfg.allow_private_dns` is true, DNS-resolved private IPs are allowed
+/// (for fake-IP / TUN proxies), while literal local/private IPs, special
+/// local/internal/metadata hostnames, and invalid hostnames remain refused.
+pub fn checkHost(io: Io, host: []const u8, cfg: FetchConfig) BlockKind {
+    if (isSpecialLocalHost(host)) return .literal;
+    if (parseLiteralIp(host)) |ip| return if (privateIp(ip)) .literal else .none;
+    const name = Io.net.HostName.init(host) catch return .literal;
+    if (cfg.allow_private_dns) return .none;
     var buf: [16]Io.net.HostName.LookupResult = undefined;
     var q: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
-    name.lookup(io, &q, .{ .port = 443 }) catch return false; // unresolvable: the fetch fails anyway
+    name.lookup(io, &q, .{ .port = 443 }) catch return .none; // unresolvable: the fetch fails anyway
     while (q.getOneUncancelable(io)) |r| switch (r) {
-        .address => |ip| if (privateIp(ip)) return true,
+        .address => |ip| if (privateIp(ip)) return .dns,
         .canonical_name => {},
     } else |_| {}
-    return false;
+    return .none;
+}
+
+/// True when `host` is, or resolves to, a non-public address.
+pub fn isPrivateHost(io: Io, host: []const u8) bool {
+    return checkHost(io, host, .{}) != .none;
 }
 
 fn trusted(e: Env, host: []const u8) bool {
@@ -134,9 +253,11 @@ pub fn fetchTool(a: Allocator, e: Env, input: json.Value) tools.Output {
     var hops: usize = 0;
     while (true) : (hops += 1) {
         const host = hostOf(a, url) orelse return tools.Output.errFmt(a, "not an http(s) URL: {s}", .{url});
-        if (!trusted(e, host) and isPrivateHost(e.k.io, host)) {
-            return tools.Output.errFmt(a, "refusing to fetch {s}: {s} is a local or private address (allow it with a permission rule web_fetch(domain:{s}))", .{ url, host, host });
-        }
+        if (!trusted(e, host)) switch (checkHost(e.k.io, host, e.fetch)) {
+            .none => {},
+            .literal => return tools.Output.errFmt(a, "refusing to fetch {s}: {s} is a local or private address (allow it with a permission rule web_fetch(domain:{s}))", .{ url, host, host }),
+            .dns => return tools.Output.errFmt(a, "refusing to fetch {s}: {s} resolves to a private address (allow it with a permission rule web_fetch(domain:{s}), or set web_fetch.allow_private_dns in ~/.config/oi/config.json if using a fake-IP / TUN proxy)", .{ url, host, host }),
+        };
         const res = transport.fetch(e.k, a, .{
             .url = url,
             .headers = &.{
@@ -521,4 +642,211 @@ test parseDuckDuckGo {
     try std.testing.expectEqualStrings("Zig Docs", hits.items[0].title);
     try std.testing.expectEqualStrings("The Zig language & std.", hits.items[0].snippet);
     try std.testing.expectEqualStrings("https://example.com/", hits.items[1].url);
+}
+
+test "allow_private_dns relaxes DNS checks while keeping literal local/private/metadata blocked" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const strict: FetchConfig = .{ .allow_private_dns = false };
+    const relaxed: FetchConfig = .{ .allow_private_dns = true };
+
+    // DNS returning fake-IP (198.18.0.0/15), Tailscale/CGNAT (100.64.0.0/10),
+    // RFC1918, loopback, or ULA is blocked by default, allowed with allow_private_dns.
+    const private_dns_ips = [_]Io.net.IpAddress{
+        try Io.net.IpAddress.parse("198.18.0.1", 0),
+        try Io.net.IpAddress.parse("198.19.255.254", 0),
+        try Io.net.IpAddress.parse("100.64.0.1", 0),
+        try Io.net.IpAddress.parse("10.0.0.1", 0),
+        try Io.net.IpAddress.parse("192.168.1.1", 0),
+        try Io.net.IpAddress.parse("127.0.0.1", 0),
+        try Io.net.IpAddress.parse("fd00::1", 0),
+    };
+    for (private_dns_ips) |ip| {
+        const ips = [_]Io.net.IpAddress{ip};
+        try std.testing.expectEqual(BlockKind.dns, checkHostWithIps("example.com", &ips, strict));
+        try std.testing.expectEqual(BlockKind.none, checkHostWithIps("example.com", &ips, relaxed));
+    }
+
+    // Public DNS result passes under both modes.
+    const public_ips = [_]Io.net.IpAddress{
+        try Io.net.IpAddress.parse("93.184.216.34", 0),
+        try Io.net.IpAddress.parse("2606:4700::1111", 0),
+    };
+    try std.testing.expectEqual(BlockKind.none, checkHostWithIps("example.com", &public_ips, strict));
+    try std.testing.expectEqual(BlockKind.none, checkHostWithIps("example.com", &public_ips, relaxed));
+
+    // Even with allow_private_dns enabled, literal local, private, metadata,
+    // obfuscated IPv4, and invalid hostnames remain refused.
+    const always_blocked = [_][]const u8{
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+        "sub.localhost",
+        "sub.localhost.",
+        "printer.local",
+        "printer.local.",
+        "service.internal",
+        "metadata.google.internal",
+        "metadata.google.internal.",
+        "metadata.goog",
+        "127.0.0.1",
+        "127.0.0.1.",
+        "127.1",
+        "0177.0.0.1",
+        "0x7f000001",
+        "2130706433",
+        "0",
+        "169.254.169.254",
+        "169.254.43518",
+        "2852039166",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "198.18.0.1",
+        "::1",
+        "::",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "fd00::1",
+        "64:ff9b::7f00:1",
+        "2002:a9fe:a9fe::1",
+        "",
+        ".",
+        "bad_host.example",
+        "%6c%6f%63%61%6c%68%6f%73%74",
+    };
+    for (always_blocked) |host| {
+        try std.testing.expectEqual(BlockKind.literal, checkHost(io, host, strict));
+        try std.testing.expectEqual(BlockKind.literal, checkHost(io, host, relaxed));
+    }
+
+    // Normal hostnames and public literal IPs pass when allow_private_dns is enabled.
+    try std.testing.expectEqual(BlockKind.none, checkHost(io, "example.com", relaxed));
+    try std.testing.expectEqual(BlockKind.none, checkHost(io, "docs.ziglang.org", relaxed));
+    try std.testing.expectEqual(BlockKind.none, checkHost(io, "93.184.216.34", relaxed));
+    try std.testing.expectEqual(BlockKind.none, checkHost(io, "2606:4700::1111", relaxed));
+}
+
+test "fetchTool enforces literal private checks across redirects even with allow_private_dns" {
+    const testing = std.testing;
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Local mock HTTP proxy serving a fake public host and two SSRF redirects.
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+
+    var srv_fut = try io.concurrent(struct {
+        fn run(s_io: Io, s: *Io.net.Server) void {
+            while (true) {
+                var stream = s.accept(s_io) catch return;
+                defer stream.close(s_io);
+                var req_buf: [2048]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    var rbuf: [1][]u8 = .{req_buf[total..]};
+                    const n = stream.read(s_io, &rbuf) catch break;
+                    if (n == 0) break;
+                    total += n;
+                    if (std.mem.find(u8, req_buf[0..total], "\r\n\r\n") != null) break;
+                }
+                const head = req_buf[0..total];
+                const resp: []const u8 = if (std.mem.startsWith(u8, head, "CONNECT "))
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else if (std.mem.find(u8, head, "GET http://example.invalid/ok ") != null)
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nproxy-ok"
+                else if (std.mem.find(u8, head, "GET http://example.invalid/to-meta ") != null)
+                    "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else if (std.mem.find(u8, head, "GET http://example.invalid/to-local ") != null)
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:8080/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(s_io, &wbuf);
+                w.interface.writeAll(resp) catch continue;
+                w.interface.flush() catch continue;
+            }
+        }
+    }.run, .{ io, &srv });
+    defer srv_fut.cancel(io);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock.jsonl", .data = "{\"text\":\"ok\"}\n" });
+    const mock_path = try std.fs.path.join(testing.allocator, &.{ cwd, "mock.jsonl" });
+    defer testing.allocator.free(mock_path);
+
+    var proxy_buf: [64]u8 = undefined;
+    const proxy_url = try std.fmt.bufPrint(&proxy_buf, "http://127.0.0.1:{d}", .{port});
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("XDG_CONFIG_HOME", cwd);
+    try env_map.put("HOME", cwd);
+    try env_map.put("OI_OFFLINE", "1");
+    try env_map.put("HTTP_PROXY", proxy_url);
+
+    var diag: Kernel.Diagnostic = .{};
+    const k = try Kernel.open(testing.allocator, io, &env_map, .{
+        .cwd = cwd,
+        .data_dir = cwd,
+        .db_path = ":memory:",
+        .provider = "mock",
+        .mock_script = mock_path,
+        .mode = .yolo,
+        .no_plugins = true,
+        .sandbox = .off,
+    }, &diag);
+    defer k.close();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cancel: Cancel = .{};
+    const env: Env = .{
+        .k = k,
+        .cancel = &cancel,
+        .fetch = .{ .allow_private_dns = true },
+    };
+
+    // Literal loopback/metadata hosts stay blocked even when allow_private_dns is true.
+    for ([_][]const u8{
+        "http://localhost:1/",
+        "http://127.0.0.1:1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[::1]:1/",
+    }) |u| {
+        const input = try json.object(a, .{ .url = u });
+        const out = fetchTool(a, env, input);
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.find(u8, out.content, "is a local or private address") != null);
+    }
+
+    // Normal hostname fetches through proxy when allow_private_dns is true.
+    {
+        const out = fetchTool(a, env, try json.object(a, .{ .url = "http://example.invalid/ok" }));
+        try testing.expect(!out.is_error);
+        try testing.expect(std.mem.find(u8, out.content, "proxy-ok") != null);
+    }
+
+    // Redirect hops to literal metadata/localhost addresses remain blocked.
+    {
+        const out = fetchTool(a, env, try json.object(a, .{ .url = "http://example.invalid/to-meta" }));
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.find(u8, out.content, "169.254.169.254 is a local or private address") != null);
+    }
+    {
+        const out = fetchTool(a, env, try json.object(a, .{ .url = "http://example.invalid/to-local" }));
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.find(u8, out.content, "localhost is a local or private address") != null);
+    }
 }

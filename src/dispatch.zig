@@ -524,7 +524,7 @@ fn runCore(a: Allocator, job: CoreJob) Result {
     else if (eql(u8, n, "glob"))
         search.globTool(a, .{ .io = job.env.io, .env = job.env.env, .cwd = job.env.cwd, .cancel = job.cancel, .rules = job.search_rules, .tool = "glob" }, job.input)
     else if (eql(u8, n, "web_fetch"))
-        web.fetchTool(a, .{ .k = job.k, .cancel = job.cancel, .trusted_hosts = job.trusted_hosts, .search = job.k.cfg.web_search }, job.input)
+        web.fetchTool(a, .{ .k = job.k, .cancel = job.cancel, .trusted_hosts = job.trusted_hosts, .fetch = job.k.cfg.web_fetch, .search = job.k.cfg.web_search }, job.input)
     else if (eql(u8, n, "web_search"))
         web.searchTool(a, .{ .k = job.k, .cancel = job.cancel, .search = job.k.cfg.web_search }, job.input)
     else
