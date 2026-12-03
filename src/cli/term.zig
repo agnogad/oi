@@ -457,8 +457,12 @@ pub const KeyReader = struct {
                 return .none;
             }
         }
-        var pbuf: [32]u8 = undefined;
-        const plen = @min(i - 2, pbuf.len);
+        var pbuf: [64]u8 = undefined;
+        const plen = i - 2;
+        if (plen > pbuf.len) {
+            kr.take(i + 1);
+            return .none;
+        }
         @memcpy(pbuf[0..plen], kr.buf.items[2..][0..plen]); // take shifts buf
         const params = pbuf[0..plen];
         const final = kr.buf.items[i];
@@ -484,7 +488,13 @@ pub const KeyReader = struct {
                 else => .none,
             };
         }
-        const mod = if (std.mem.findScalar(u8, params, ';')) |j| params[j + 1 ..] else "";
+        if (final == 'u') return decodeKittyU(params);
+        const mod_ev = if (std.mem.findScalar(u8, params, ';')) |j| params[j + 1 ..] else "";
+        const mod_colon = std.mem.findScalar(u8, mod_ev, ':');
+        if (mod_colon) |c_idx| {
+            if (eql(u8, mod_ev[c_idx + 1 ..], "3")) return .none; // kitty release event
+        }
+        const mod = if (mod_colon) |c_idx| mod_ev[0..c_idx] else mod_ev;
         const word = eql(u8, mod, "5") or eql(u8, mod, "3");
         switch (final) {
             'A' => return .up,
@@ -494,7 +504,6 @@ pub const KeyReader = struct {
             'H' => return .home,
             'F' => return .end,
             'Z' => return .shift_tab,
-            'u' => if (std.mem.startsWith(u8, params, "13;")) return .newline, // kitty: modified Enter
             '~' => {
                 const map = [_]struct { []const u8, Key }{
                     .{ "1", .home },      .{ "7", .home },
@@ -509,6 +518,180 @@ pub const KeyReader = struct {
             else => {},
         }
         return .none;
+    }
+
+    /// Decodes a Kitty keyboard protocol CSI-u sequence:
+    /// `codepoint[:shifted[:base]][;modifiers[:event_type]][;text]`
+    fn decodeKittyU(params: []const u8) Key {
+        const mod_shift: u32 = 1 << 0;
+        const mod_alt: u32 = 1 << 1;
+        const mod_ctrl: u32 = 1 << 2;
+        const mod_caps_lock: u32 = 1 << 6;
+        const mod_num_lock: u32 = 1 << 7;
+
+        var fields = std.mem.splitScalar(u8, params, ';');
+        const key_part = fields.next() orelse return .none;
+        const mod_part = fields.next();
+        const text_part = fields.next();
+        if (fields.next() != null) return .none;
+
+        var key_it = std.mem.splitScalar(u8, key_part, ':');
+        const code = std.fmt.parseUnsigned(u32, key_it.next() orelse return .none, 10) catch return .none;
+        const shifted: ?u32 = if (key_it.next()) |s|
+            (if (s.len > 0) std.fmt.parseUnsigned(u32, s, 10) catch return .none else null)
+        else
+            null;
+        const base: ?u32 = if (key_it.next()) |s|
+            (if (s.len > 0) std.fmt.parseUnsigned(u32, s, 10) catch return .none else null)
+        else
+            null;
+        if (key_it.next() != null) return .none;
+
+        var mods: u32 = 0;
+        if (mod_part) |mp| {
+            if (mp.len > 0) {
+                var mod_it = std.mem.splitScalar(u8, mp, ':');
+                const mod_s = mod_it.next().?;
+                if (mod_s.len > 0) {
+                    const mod_val = std.fmt.parseUnsigned(u32, mod_s, 10) catch return .none;
+                    mods = mod_val -| 1;
+                }
+                if (mod_it.next()) |ev_s| {
+                    if (ev_s.len > 0) {
+                        const ev = std.fmt.parseUnsigned(u32, ev_s, 10) catch return .none;
+                        if (ev != 1 and ev != 2) return .none; // ignore release (:3) and unknown events
+                    }
+                }
+                if (mod_it.next() != null) return .none;
+            }
+        }
+
+        var text_cp: ?u21 = null;
+        if (text_part) |tp| {
+            if (tp.len > 0) {
+                var text_it = std.mem.splitScalar(u8, tp, ':');
+                var count: usize = 0;
+                var first: ?u21 = null;
+                while (text_it.next()) |cp_s| {
+                    if (cp_s.len == 0) return .none;
+                    const v = std.fmt.parseUnsigned(u32, cp_s, 10) catch return .none;
+                    if (count == 0) first = toPrintableRune(v);
+                    count += 1;
+                }
+                if (count == 1) text_cp = first;
+            }
+        }
+
+        const shift = (mods & mod_shift) != 0;
+        const alt = (mods & mod_alt) != 0;
+        const ctrl = (mods & mod_ctrl) != 0;
+        const caps_lock = (mods & mod_caps_lock) != 0;
+        const active_mods = mods & ~(mod_caps_lock | mod_num_lock);
+        const has_non_shift = (active_mods & ~mod_shift) != 0;
+        const has_super_etc = (active_mods & ~(mod_shift | mod_alt | mod_ctrl)) != 0;
+
+        // Kitty keypad functional keys (57399..57427) and standard control keys
+        switch (code) {
+            57399...57408 => return if (has_non_shift) .none else .{ .rune = @intCast('0' + (code - 57399)) },
+            57409 => return if (has_non_shift) .none else .{ .rune = '.' },
+            57410 => return if (has_non_shift) .none else .{ .rune = '/' },
+            57411 => return if (has_non_shift) .none else .{ .rune = '*' },
+            57412 => return if (has_non_shift) .none else .{ .rune = '-' },
+            57413 => return if (has_non_shift) .none else .{ .rune = '+' },
+            57414 => { // KP_ENTER
+                if (has_super_etc) return .none;
+                return if (shift or alt or ctrl) .newline else .enter;
+            },
+            57415 => return if (has_non_shift) .none else .{ .rune = '=' },
+            57416 => return if (has_non_shift) .none else .{ .rune = ',' },
+            57417 => return if (has_super_etc) .none else if (ctrl or alt) .word_left else .left,
+            57418 => return if (has_super_etc) .none else if (ctrl or alt) .word_right else .right,
+            57419 => return if (has_super_etc) .none else .up,
+            57420 => return if (has_super_etc) .none else .down,
+            57421 => return if (has_super_etc) .none else .page_up,
+            57422 => return if (has_super_etc) .none else .page_down,
+            57423 => return if (has_super_etc) .none else .home,
+            57424 => return if (has_super_etc) .none else .end,
+            57425 => return .none, // KP_INSERT
+            57426 => return if (has_super_etc) .none else if (ctrl or alt) .word_delete else .delete,
+            57427 => return .none, // KP_BEGIN
+            13 => {
+                if (has_super_etc) return .none;
+                return if (shift or alt or ctrl) .newline else .enter;
+            },
+            10 => return if (has_super_etc) .none else .newline,
+            9 => {
+                if (active_mods == 0) return .tab;
+                if (active_mods == mod_shift) return .shift_tab;
+                return .none;
+            },
+            27 => return if (active_mods == 0) .esc else .none,
+            127, 8 => {
+                if (has_super_etc) return .none;
+                return if (ctrl or alt) .word_backspace else .backspace;
+            },
+            else => {},
+        }
+
+        if (active_mods == mod_ctrl) {
+            const k = if (code < 128) code else (base orelse code);
+            const low = if (k >= 'A' and k <= 'Z') k + 32 else k;
+            return switch (low) {
+                'a' => .home,
+                'b' => .left,
+                'c' => .ctrl_c,
+                'd' => .ctrl_d,
+                'e' => .end,
+                'f' => .right,
+                'h' => .backspace,
+                'i' => .tab,
+                'j' => .newline,
+                'k' => .ctrl_k,
+                'l' => .ctrl_l,
+                'm' => .enter,
+                'n' => .down,
+                'o' => .ctrl_o,
+                'p' => .ctrl_p,
+                'u' => .ctrl_u,
+                'v' => .ctrl_v,
+                'w' => .word_backspace,
+                'z' => .ctrl_z,
+                '[' => .esc,
+                else => .none,
+            };
+        }
+
+        if (active_mods == mod_alt) {
+            const k = if (code < 128) code else (base orelse code);
+            const low = if (k >= 'A' and k <= 'Z') k + 32 else k;
+            return switch (low) {
+                'b' => .word_left,
+                'f' => .word_right,
+                'd' => .word_delete,
+                else => .none,
+            };
+        }
+
+        if (has_non_shift) return .none;
+
+        if (text_cp) |r| return .{ .rune = r };
+        if (code >= 'a' and code <= 'z') {
+            return .{ .rune = @intCast(if (shift != caps_lock) code - 32 else code) };
+        }
+        if (shift) {
+            if (shifted) |sc| {
+                if (toPrintableRune(sc)) |r| return .{ .rune = r };
+            }
+        }
+        if (toPrintableRune(code)) |r| return .{ .rune = r };
+        return .none;
+    }
+
+    fn toPrintableRune(v: u32) ?u21 {
+        if (v < 0x20 or v == 0x7f or (v >= 0x80 and v <= 0x9f)) return null;
+        if (v >= 0xE000 and v <= 0xF8FF) return null; // PUA (Kitty functional keys)
+        if (v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF)) return null;
+        return @intCast(v);
     }
 
     fn readPaste(kr: *KeyReader) Key {
@@ -716,4 +899,141 @@ test "key decoding" {
     try std.testing.expectEqualStrings("x\ry", kr.next(0).paste);
     try std.testing.expectEqual(@as(u21, 'é'), kr.next(0).rune);
     try std.testing.expect(kr.next(0) == .ctrl_c);
+}
+
+test "kitty csi-u keypad keys" {
+    const gpa = std.testing.allocator;
+    var kr: KeyReader = .{ .tty = undefined, .gpa = gpa };
+    defer kr.deinit();
+
+    // KP_0..KP_9 (57399..57408), plain and with NumLock / press / repeat / base / text
+    kr.feed("\x1b[57399u\x1b[57400;1u\x1b[57401;129u\x1b[57402;1:1u\x1b[57403;129:2u" ++
+        "\x1b[57404;129;53u\x1b[57405::54;129u\x1b[57406u\x1b[57407u\x1b[57408u");
+    for ('0'..'9' + 1) |ch| {
+        try std.testing.expectEqual(@as(u21, @intCast(ch)), kr.next(0).rune);
+    }
+
+    // Keypad operators & punctuation
+    kr.feed("\x1b[57409u\x1b[57410u\x1b[57411u\x1b[57412u\x1b[57413u\x1b[57415u\x1b[57416u");
+    for ("./*-+=,") |ch| {
+        try std.testing.expectEqual(@as(u21, ch), kr.next(0).rune);
+    }
+
+    // Ctrl/Alt on keypad character keys are ignored
+    kr.feed("\x1b[57399;5u\x1b[57413;3u");
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+
+    // KP_ENTER (57414): plain, NumLock, repeat -> .enter; Shift/Alt/Ctrl -> .newline
+    kr.feed("\x1b[57414u\x1b[57414;1u\x1b[57414;129u\x1b[57414;1:2u" ++
+        "\x1b[57414;2u\x1b[57414;130u\x1b[57414;3u\x1b[57414;5u\x1b[57414;9u");
+    try std.testing.expect(kr.next(0) == .enter);
+    try std.testing.expect(kr.next(0) == .enter);
+    try std.testing.expect(kr.next(0) == .enter);
+    try std.testing.expect(kr.next(0) == .enter);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .none);
+
+    // Keypad navigation keys (57417..57427)
+    kr.feed("\x1b[57417u\x1b[57417;5u\x1b[57417;3u" ++
+        "\x1b[57418u\x1b[57418;5u\x1b[57418;3u" ++
+        "\x1b[57419u\x1b[57420u\x1b[57421u\x1b[57422u\x1b[57423u\x1b[57424u" ++
+        "\x1b[57425u\x1b[57426u\x1b[57426;5u\x1b[57426;3u\x1b[57427u");
+    try std.testing.expect(kr.next(0) == .left);
+    try std.testing.expect(kr.next(0) == .word_left);
+    try std.testing.expect(kr.next(0) == .word_left);
+    try std.testing.expect(kr.next(0) == .right);
+    try std.testing.expect(kr.next(0) == .word_right);
+    try std.testing.expect(kr.next(0) == .word_right);
+    try std.testing.expect(kr.next(0) == .up);
+    try std.testing.expect(kr.next(0) == .down);
+    try std.testing.expect(kr.next(0) == .page_up);
+    try std.testing.expect(kr.next(0) == .page_down);
+    try std.testing.expect(kr.next(0) == .home);
+    try std.testing.expect(kr.next(0) == .end);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .delete);
+    try std.testing.expect(kr.next(0) == .word_delete);
+    try std.testing.expect(kr.next(0) == .word_delete);
+    try std.testing.expect(kr.next(0) == .none);
+}
+
+test "kitty csi-u standard keys, modifiers, printable runes, and release events" {
+    const gpa = std.testing.allocator;
+    var kr: KeyReader = .{ .tty = undefined, .gpa = gpa };
+    defer kr.deinit();
+
+    // Release events (:3) are ignored without dropping subsequent keys
+    kr.feed("\x1b[57399;1:3u\x1b[57399;:3u\x1b[57414;1:3u\x1b[13;2:3u\x1b[97;1:3u\x1b[1;1:3A\x1b[57400u");
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expectEqual(@as(u21, '1'), kr.next(0).rune);
+
+    // Enter, Tab, Escape, Backspace
+    kr.feed("\x1b[13u\x1b[13;1u\x1b[13;129u\x1b[13;2u\x1b[13;3u\x1b[13;5u\x1b[13;130u" ++
+        "\x1b[9u\x1b[9;1u\x1b[9;2u\x1b[9;130u\x1b[9;5u" ++
+        "\x1b[27u\x1b[27;1:1u\x1b[27;2u" ++
+        "\x1b[127u\x1b[127;2u\x1b[127;3u\x1b[127;5u\x1b[8u");
+    try std.testing.expect(kr.next(0) == .enter);
+    try std.testing.expect(kr.next(0) == .enter);
+    try std.testing.expect(kr.next(0) == .enter);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .newline);
+    try std.testing.expect(kr.next(0) == .tab);
+    try std.testing.expect(kr.next(0) == .tab);
+    try std.testing.expect(kr.next(0) == .shift_tab);
+    try std.testing.expect(kr.next(0) == .shift_tab);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .esc);
+    try std.testing.expect(kr.next(0) == .esc);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .backspace);
+    try std.testing.expect(kr.next(0) == .backspace);
+    try std.testing.expect(kr.next(0) == .word_backspace);
+    try std.testing.expect(kr.next(0) == .word_backspace);
+    try std.testing.expect(kr.next(0) == .backspace);
+
+    // Ctrl and Alt shortcuts (including base-layout key & NumLock; Ctrl+Shift ignored)
+    kr.feed("\x1b[99;5u\x1b[1089::99;5u\x1b[99;133u\x1b[99;6u\x1b[119;5u\x1b[98;3u\x1b[102;3u\x1b[100;3u");
+    try std.testing.expect(kr.next(0) == .ctrl_c);
+    try std.testing.expect(kr.next(0) == .ctrl_c);
+    try std.testing.expect(kr.next(0) == .ctrl_c);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .word_backspace);
+    try std.testing.expect(kr.next(0) == .word_left);
+    try std.testing.expect(kr.next(0) == .word_right);
+    try std.testing.expect(kr.next(0) == .word_delete);
+
+    // Printable Unicode codepoints (plain, shifted, CapsLock, associated text, non-ASCII, emoji)
+    kr.feed("\x1b[97u\x1b[97:65;2u\x1b[49:33;2u\x1b[97;2u\x1b[97;65u\x1b[97;66u\x1b[97:65;66u\x1b[49:33;66u" ++
+        "\x1b[59;2;58u\x1b[233u\x1b[233:201;2u\x1b[128512u");
+    try std.testing.expectEqual(@as(u21, 'a'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 'A'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, '!'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 'A'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 'A'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 'a'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 'a'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, '!'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, ':'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 'é'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 'É'), kr.next(0).rune);
+    try std.testing.expectEqual(@as(u21, 0x1F600), kr.next(0).rune);
+
+    // Unknown PUA functional keys (e.g. Left Shift, CapsLock) & malformed CSI-u -> .none
+    kr.feed("\x1b[57441;2u\x1b[57358;65u\x1b[u\x1b[55296u\x1b[99999999u");
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .none);
 }
