@@ -80,7 +80,9 @@ const Updater = struct {
     client: std.http.Client,
 
     fn init(arena: Allocator, io: Io, env: *const Environ.Map) Updater {
-        return .{ .arena = arena, .io = io, .env = env, .client = .{ .allocator = arena, .io = io } };
+        var u: Updater = .{ .arena = arena, .io = io, .env = env, .client = .{ .allocator = arena, .io = io } };
+        oi.transport.configureClient(&u.client, arena, env);
+        return u;
     }
 
     fn deinit(u: *Updater) void {

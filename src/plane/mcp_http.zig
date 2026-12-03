@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
 const sse = @import("../sse.zig");
+const transport = @import("../transport.zig");
 const Kernel = @import("../Kernel.zig");
 const version = @import("build_options").version;
 
@@ -124,7 +125,7 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
         } else try extra.append(a, h);
     }
     const ua = try std.fmt.allocPrint(a, "oi/{s}", .{version});
-    var r = try k.http.request(req.method, uri, .{
+    var r = try transport.openRequest(&k.http, k.env, req.method, uri, .{
         .redirect_behavior = .unhandled,
         .keep_alive = false,
         .headers = .{
@@ -135,6 +136,7 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
         .extra_headers = extra.items,
     });
     defer r.deinit();
+    if (r.connection) |conn| conn.closing = true;
     if (req.body) |body| {
         r.transfer_encoding = .{ .content_length = body.len };
         var bw = try r.sendBodyUnflushed(&.{});
@@ -179,10 +181,12 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
     var raw: std.ArrayList(u8) = .empty;
     out.stream = streaming;
     while (!stream.stop) {
-        body_r.fillMore() catch |e| switch (e) {
-            error.EndOfStream => break,
-            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
-        };
+        if (body_r.bufferedLen() == 0) {
+            body_r.fillMore() catch |e| switch (e) {
+                error.EndOfStream => break,
+                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            };
+        }
         const chunk = body_r.buffered();
         if (streaming) {
             try parser.feed(chunk);

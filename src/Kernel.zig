@@ -20,6 +20,7 @@ const json = @import("json.zig");
 const util = @import("util.zig");
 const Store = @import("Store.zig");
 const llm = @import("llm.zig");
+const transport = @import("transport.zig");
 const dispatch = @import("dispatch.zig");
 const gate = @import("gate.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -404,7 +405,10 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
         .child_env = .init(gpa),
     };
     errdefer k.arena.deinit();
+    errdefer k.child_env.deinit();
+    errdefer k.http.deinit();
     const a = k.arena.allocator();
+    transport.configureClient(&k.http, a, env);
 
     if (!std.mem.eql(u8, cfg.db_path, ":memory:")) {
         Io.Dir.cwd().createDirPath(io, util.dirname(cfg.db_path)) catch {};
