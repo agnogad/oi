@@ -383,15 +383,18 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                 const caps = json.get(params, "clientCapabilities") orelse json.emptyObject();
                 r.notices = json.isObject(json.get(json.get(caps, "session") orelse .null, "notices") orelse .null);
                 r.subagents = json.isObject(json.get(caps, "subagents") orelse .null);
-                return q.reply("{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true,\"promptCapabilities\":{{\"image\":true,\"audio\":false,\"embeddedContext\":true}},\"mcpCapabilities\":{{\"http\":true,\"sse\":false}},\"sessionCapabilities\":{{\"list\":{{}},\"resume\":{{}},\"close\":{{}}}}}},\"authMethods\":[],\"agentInfo\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}}}}", .{json.fmtString(version)});
+                const auth = try authMethodsV1(a, TerminalAuthCaps.fromClientCaps(caps), k.self_exe);
+                return q.reply("{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true,\"promptCapabilities\":{{\"image\":true,\"audio\":false,\"embeddedContext\":true}},\"mcpCapabilities\":{{\"http\":true,\"sse\":false}},\"sessionCapabilities\":{{\"list\":{{}},\"resume\":{{}},\"close\":{{}}}}}},\"authMethods\":{s},\"agentInfo\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}}}}", .{ auth, json.fmtString(version) });
             }
             r.version = protocol_version;
             r.notices = true;
             r.subagents = true;
             q.reply("{{\"protocolVersion\":{d},\"info\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}},\"capabilities\":{{\"session\":{{\"prompt\":{{\"embeddedContext\":{{}},\"image\":{{}}}},\"mcp\":{{\"stdio\":{{}},\"http\":{{}}}}}}}}}}", .{ protocol_version, json.fmtString(version) });
         },
-        // v1: no auth methods are advertised; nothing to do
-        .authenticate => q.reply("{{}}", .{}),
+        .authenticate => {
+            if (validateAuthenticate(params)) |msg| return q.fail(Code.invalid_params, msg);
+            q.reply("{{}}", .{});
+        },
         .@"session/new" => {
             const cwd = json.strOr(params, "cwd", k.cfg.cwd);
             if (!std.fs.path.isAbsolute(cwd)) return q.fail(Code.invalid_params, "cwd must be an absolute path");
@@ -1277,6 +1280,91 @@ fn replayHistory(r: *Rpc, a: Allocator, info: Store.SessionInfo) Allocator.Error
 
 // ---- helpers ------------------------------------------------------------------------
 
+const auth_method_credentials = "oi";
+
+/// Terminal auth capabilities advertised by a v1 client in `initialize`.
+const TerminalAuthCaps = struct {
+    /// ACP v1.22 stabilized capability: `clientCapabilities.auth.terminal == true`.
+    standard: bool = false,
+    /// Legacy / registry capability: `clientCapabilities._meta["terminal-auth"] == true`.
+    meta: bool = false,
+
+    fn fromClientCaps(caps: json.Value) TerminalAuthCaps {
+        return .{
+            .standard = json.boolean(json.get(caps, "auth") orelse .null, "terminal"),
+            .meta = json.boolean(json.get(caps, "_meta") orelse .null, "terminal-auth"),
+        };
+    }
+
+    fn enabled(c: TerminalAuthCaps) bool {
+        return c.standard or c.meta;
+    }
+};
+
+const TerminalAuthMethod = struct {
+    id: []const u8,
+    name: []const u8,
+    description: []const u8,
+    sub: []const u8,
+};
+
+const terminal_auth_methods = [_]TerminalAuthMethod{
+    .{
+        .id = "login-codex",
+        .name = "ChatGPT subscription",
+        .description = "Sign in with a ChatGPT Plus, Pro, Business, Enterprise or Edu plan (`oi login codex`)",
+        .sub = "codex",
+    },
+    .{
+        .id = "login-grok",
+        .name = "Grok subscription",
+        .description = "Sign in with a SuperGrok or X Premium plan (`oi login grok`)",
+        .sub = "grok",
+    },
+};
+
+/// Formats the ACP v1 `authMethods` JSON array for `initialize`.
+fn authMethodsV1(a: Allocator, caps: TerminalAuthCaps, self_exe: []const u8) Allocator.Error![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "[{\"id\":\"" ++ auth_method_credentials ++ "\",\"name\":\"Configured credentials\",\"description\":\"Use API keys from environment variables, config, or OS keychain (`oi secret set`), or an existing `oi login` subscription\"}");
+    if (caps.enabled()) {
+        const cmd = if (self_exe.len > 0) self_exe else "oi";
+        for (terminal_auth_methods) |m| {
+            try b.print(a, ",{{\"id\":{f},\"name\":{f},\"description\":{f},\"type\":\"terminal\",\"args\":[\"login\",{f}]", .{
+                json.fmtString(m.id),
+                json.fmtString(m.name),
+                json.fmtString(m.description),
+                json.fmtString(m.sub),
+            });
+            if (caps.meta) {
+                try b.print(a, ",\"_meta\":{{\"terminal-auth\":{{\"command\":{f},\"args\":[\"login\",{f}],\"label\":{f}}}}}", .{
+                    json.fmtString(cmd),
+                    json.fmtString(m.sub),
+                    json.fmtString(m.name),
+                });
+            }
+            try b.append(a, '}');
+        }
+    }
+    try b.append(a, ']');
+    return b.items;
+}
+
+/// Validates an ACP v1 `authenticate` request's `methodId`.
+/// Returns null on success or an error message for `-32602`.
+fn validateAuthenticate(params: json.Value) ?[]const u8 {
+    const raw = json.get(params, "methodId") orelse return "methodId is required";
+    const id = json.asStr(raw) orelse return "methodId must be a string";
+    if (id.len == 0) return "methodId is required";
+    if (std.mem.eql(u8, id, auth_method_credentials)) return null;
+    for (terminal_auth_methods) |m| {
+        if (std.mem.eql(u8, id, m.id)) {
+            return "terminal auth methods must be run in a terminal, not via authenticate";
+        }
+    }
+    return "unknown auth methodId";
+}
+
 fn errorText(e: anyerror) []const u8 {
     return switch (e) {
         error.NoSession, error.NotFound => "no such session",
@@ -1353,4 +1441,90 @@ test stopReason {
     try std.testing.expectEqualStrings("other", toolKind("mcp__x"));
     var b: [32]u8 = undefined;
     try std.testing.expectEqualStrings("2026-11-30T00:00:00Z", rfc3339(&b, 1795996800 * std.time.ns_per_s));
+}
+
+test "v1 authMethods without terminal capability" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const caps = TerminalAuthCaps.fromClientCaps(try json.parse(a, "{\"fs\":{\"readTextFile\":false}}"));
+    try std.testing.expect(!caps.enabled());
+
+    const raw = try authMethodsV1(a, caps, "/usr/local/bin/oi");
+    const list = try json.parse(a, raw);
+    const entries = json.items(list);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqualStrings("oi", json.str(entries[0], "id"));
+    try std.testing.expectEqualStrings("Configured credentials", json.str(entries[0], "name"));
+    try std.testing.expect(json.str(entries[0], "description").len > 0);
+    try std.testing.expect(json.get(entries[0], "type") == null);
+}
+
+test "v1 authMethods with auth.terminal capability" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const caps = TerminalAuthCaps.fromClientCaps(try json.parse(a, "{\"auth\":{\"terminal\":true}}"));
+    try std.testing.expect(caps.standard);
+    try std.testing.expect(!caps.meta);
+
+    const raw = try authMethodsV1(a, caps, "/usr/local/bin/oi");
+    const entries = json.items(try json.parse(a, raw));
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqualStrings("oi", json.str(entries[0], "id"));
+
+    try std.testing.expectEqualStrings("login-codex", json.str(entries[1], "id"));
+    try std.testing.expectEqualStrings("terminal", json.str(entries[1], "type"));
+    const codex_args = json.arr(entries[1], "args");
+    try std.testing.expectEqual(@as(usize, 2), codex_args.len);
+    try std.testing.expectEqualStrings("login", json.asStr(codex_args[0]).?);
+    try std.testing.expectEqualStrings("codex", json.asStr(codex_args[1]).?);
+    try std.testing.expect(json.get(entries[1], "_meta") == null);
+
+    try std.testing.expectEqualStrings("login-grok", json.str(entries[2], "id"));
+    try std.testing.expectEqualStrings("terminal", json.str(entries[2], "type"));
+    const grok_args = json.arr(entries[2], "args");
+    try std.testing.expectEqual(@as(usize, 2), grok_args.len);
+    try std.testing.expectEqualStrings("login", json.asStr(grok_args[0]).?);
+    try std.testing.expectEqualStrings("grok", json.asStr(grok_args[1]).?);
+    try std.testing.expect(json.get(entries[2], "_meta") == null);
+}
+
+test "v1 authMethods with _meta.terminal-auth capability" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const caps = TerminalAuthCaps.fromClientCaps(try json.parse(a, "{\"_meta\":{\"terminal-auth\":true}}"));
+    try std.testing.expect(!caps.standard);
+    try std.testing.expect(caps.meta);
+
+    const raw = try authMethodsV1(a, caps, "");
+    const entries = json.items(try json.parse(a, raw));
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+
+    const meta = json.get(entries[1], "_meta").?;
+    const ta = json.get(meta, "terminal-auth").?;
+    try std.testing.expectEqualStrings("oi", json.str(ta, "command"));
+    try std.testing.expectEqualStrings("ChatGPT subscription", json.str(ta, "label"));
+    const ta_args = json.arr(ta, "args");
+    try std.testing.expectEqual(@as(usize, 2), ta_args.len);
+    try std.testing.expectEqualStrings("login", json.asStr(ta_args[0]).?);
+    try std.testing.expectEqualStrings("codex", json.asStr(ta_args[1]).?);
+}
+
+test validateAuthenticate {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expect(validateAuthenticate(try json.parse(a, "{\"methodId\":\"oi\"}")) == null);
+    try std.testing.expect(validateAuthenticate(try json.parse(a, "{}")) != null);
+    try std.testing.expect(validateAuthenticate(try json.parse(a, "{\"methodId\":\"\"}")) != null);
+    try std.testing.expect(validateAuthenticate(try json.parse(a, "{\"methodId\":123}")) != null);
+    try std.testing.expect(validateAuthenticate(try json.parse(a, "{\"methodId\":\"none\"}")) != null);
+    try std.testing.expect(validateAuthenticate(try json.parse(a, "{\"methodId\":\"login-codex\"}")) != null);
+    try std.testing.expect(validateAuthenticate(try json.parse(a, "{\"methodId\":\"login-grok\"}")) != null);
 }

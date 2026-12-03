@@ -245,7 +245,12 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
     if (eql(u8, cli.cmd, "checkpoint")) return commands.checkpoint(ctx);
     if (eql(u8, cli.cmd, "doctor")) return commands.doctor(ctx);
     if (eql(u8, cli.cmd, "models")) return commands.models(ctx);
-    if (eql(u8, cli.cmd, "rpc")) return oi.rpc.serve(k);
+    if (eql(u8, cli.cmd, "rpc")) {
+        if (cli.rest.items.len > 0 and eql(u8, cli.rest.items[0], "login")) {
+            return login_cmd.login(k, arena, cli.rest.items[1..]);
+        }
+        return oi.rpc.serve(k);
+    }
     if (eql(u8, cli.cmd, "serve")) return commands.serve(ctx);
     if (eql(u8, cli.cmd, "replay")) return commands.replay(ctx);
     if (eql(u8, cli.cmd, "mcp")) return mcp_cmd.run(k, arena, cli.rest.items);

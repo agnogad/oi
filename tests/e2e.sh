@@ -590,7 +590,7 @@ mock s5v1b <<'EOF'
 {"text":"The explorer says acp.txt contains from acp."}
 EOF
 out=$(OI_MOCK_SCRIPT="$T/s5v1.jsonl" timeout 30 python3 "$ROOT/tests/acp_v1_client.py" "$OI" "$W" "$T/s5v1b.jsonl" 2>&1)
-check "v1 negotiation (capabilities, authenticate)" 'grep -q "v0 initialize: -32022" <<<"$out" && grep -q "initialize: 1 oi True True \[.close., .list., .resume.\] \[\]" <<<"$out" && grep -q "authenticate: {}" <<<"$out"' "$out"
+check "v1 negotiation (capabilities, authMethods, authenticate)" 'grep -q "v0 initialize: -32022" <<<"$out" && grep -q "initialize: 1 oi True True \[.close., .list., .resume.\] \[(.oi., None)\]" <<<"$out" && grep -q "authenticate: {} | bad: -32602 -32602 -32602" <<<"$out" && grep -q "terminal authMethods: \[(.oi., None, None, False), (.login-codex., .terminal., \[.login., .codex.\], False), (.login-grok., .terminal., \[.login., .grok.\], False)\]" <<<"$out" && grep -q "registry authMethods: \[(.oi., None, None), (.login-codex., .terminal., \[.login., .codex.\]), (.login-grok., .terminal., \[.login., .grok.\])\]" <<<"$out"' "$out"
 check "v1 session/new: config options by id, modes, commands update" 'grep -q "config options: \[.model., .mode., .effort., .fast.\] | mode: " <<<"$out" && grep -q "commands update: True" <<<"$out"' "$out"
 check "v1 prompt answers its stop reason, no v2-only updates" 'grep -q "stopReason: end_turn" <<<"$out" && grep -q "updates: \[.agent_message_chunk., .config_option_update., .session_info_update., .tool_call., .tool_call_update., .usage_update.\]" <<<"$out" && grep -q "no state_update: True" <<<"$out"' "$out"
 check "v1 permission names a pending tool_call" 'grep -q "tool lifecycle: \[(.tool_call., .pending.), (.tool_call_update., .in_progress.), (.tool_call_update., .completed.)\]" <<<"$out" && grep -q "permission names an announced call: True | title: write acp.txt" <<<"$out" && [ -f "$W/acp.txt" ]' "$out"
@@ -599,6 +599,7 @@ check "v1 session/load replays chunks, then answers" 'grep -q "load replayed: \[
 check "v1 modes and config options stay in step" 'grep -q "set_mode: {} \[.read-only.\]" <<<"$out" && grep -q "set_mode bad: -32602" <<<"$out" && grep -q "mode via config option: \[.ask.\] \[.ask.\]" <<<"$out" && grep -q "set model: openai/gpt-6.2-sol" <<<"$out"' "$out"
 check "v1 session/cancel answers the prompt with cancelled" 'grep -q "cancelled: cancelled" <<<"$out" && grep -q "unknown method error: -32601" <<<"$out"' "$out"
 check "v1 with subagents: child announced first and linked" 'grep -q "v1 subagents: announced first: True | child updates: \[.agent_message_chunk., .session_message., .tool_call., .tool_call_update.\]" <<<"$out" && grep -q "v1 subagents: linked: True" <<<"$out"' "$out"
+check "v1 terminal auth args dispatch (oi rpc login)" 'out=$(OI_MOCK_SCRIPT="$T/s5v1.jsonl" "$OI" rpc login 2>&1) && grep -q "^codex " <<<"$out" && grep -q "^grok " <<<"$out"'
 
 section "M3 · HTTP daemon (OpenAPI + SSE)"
 W="$T/w5"; mkdir -p "$W"

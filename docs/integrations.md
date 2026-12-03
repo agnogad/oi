@@ -18,7 +18,8 @@ oi can be driven by other programs in three ways, and from a browser with the we
 
 v1 clients get the same sessions, tools and approvals, in v1's shape:
 
-- **Methods:** `initialize`, `authenticate` (no methods are advertised, so it does nothing), `session/new`, `session/load`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, `session/set_mode`, `session/set_config_option` and the `_oi/*` extensions.
+- **Methods:** `initialize`, `authenticate`, `session/new`, `session/load`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, `session/set_mode`, `session/set_config_option` and the `_oi/*` extensions.
+- **Authentication:** `initialize` advertises `oi` (configured credentials: API keys from environment variables, config or OS keychain, or an existing `oi login` subscription) in `authMethods`, and when the client advertises terminal auth (`auth.terminal: true` or `_meta["terminal-auth"]: true`), also `login-codex` and `login-grok` (`type: "terminal"`, `args: ["login", "codex"|"grok"]`). `authenticate` accepts `oi` and rejects unknown or terminal method ids with `-32602`.
 - **Prompts** answer `{stopReason}` when the turn ends; a failed turn is a JSON-RPC error and a cancelled one answers `cancelled`. There is no `state_update`.
 - **History:** `session/load` replays the current branch as chunks and tool calls before it answers; `session/resume` does not replay.
 - **Modes:** the permission modes (`ask`, `auto`, `yolo`, `read-only`) are also session `modes`, kept in step with the `mode` config option.

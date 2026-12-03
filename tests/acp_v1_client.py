@@ -47,9 +47,9 @@ r = c.call("initialize", {"protocolVersion": 0})
 print("v0 initialize:", r["error"]["code"], r["error"]["data"])
 r = c.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}, "clientInfo": {"name": "t", "version": "0"}})
 res = r["result"]; caps = res["agentCapabilities"]
-print("initialize:", res["protocolVersion"], res["agentInfo"]["name"], caps["loadSession"], caps["promptCapabilities"]["image"], sorted(caps["sessionCapabilities"]), res["authMethods"])
-r = c.call("authenticate", {"methodId": "none"})
-print("authenticate:", r["result"])
+print("initialize:", res["protocolVersion"], res["agentInfo"]["name"], caps["loadSession"], caps["promptCapabilities"]["image"], sorted(caps["sessionCapabilities"]), [(m["id"], m.get("type")) for m in res["authMethods"]])
+r = c.call("authenticate", {"methodId": "oi"})
+print("authenticate:", r["result"], "| bad:", c.call("authenticate", {"methodId": "none"})["error"]["code"], c.call("authenticate", {"methodId": "login-codex"})["error"]["code"], c.call("authenticate", {})["error"]["code"])
 start = len(c.log)
 r = c.call("session/new", {"cwd": cwd, "mcpServers": []})
 sid = r["result"]["sessionId"]
@@ -111,10 +111,11 @@ r = c.call("nope", {})
 print("unknown method error:", r["error"]["code"])
 print("exit:", c.close())
 
-# a client that knows sub-agent sessions and notices
+# a client that knows sub-agent sessions, notices and terminal auth
 env = dict(os.environ, OI_MOCK_SCRIPT=mock2)
 c = Conn(env)
-r = c.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"subagents": {}, "session": {"notices": {}}}})
+r = c.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"subagents": {}, "session": {"notices": {}}, "auth": {"terminal": True}}})
+print("terminal authMethods:", [(m["id"], m.get("type"), m.get("args"), "_meta" in m) for m in r["result"]["authMethods"]])
 sid = c.call("session/new", {"cwd": cwd, "mcpServers": []})["result"]["sessionId"]
 start = len(c.log)
 r = c.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "ask an explorer"}]})
@@ -126,4 +127,11 @@ for s, u in c.log[start:]:
         order_ok = False
 print("v1 subagents: announced first:", child is not None and order_ok, "| child updates:", sorted({u["sessionUpdate"] for s, u in c.log[start:] if s == child}))
 print("v1 subagents: linked:", any(x.get("type") == "session" for s, u in c.log[start:] if s == sid for x in (u.get("content") or []) if isinstance(x, dict)))
+print("exit:", c.close())
+
+# ACP registry validator handshake (_meta["terminal-auth"]: true)
+c = Conn(env)
+r = c.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"terminal": True, "fs": {"readTextFile": True, "writeTextFile": True}, "_meta": {"terminal_output": True, "terminal-auth": True}}, "clientInfo": {"name": "ACP Registry Validator", "version": "1.0.0"}})
+meta_auth = [(m["id"], m.get("type"), m.get("_meta", {}).get("terminal-auth", {}).get("args")) for m in r["result"]["authMethods"]]
+print("registry authMethods:", meta_auth)
 print("exit:", c.close())
