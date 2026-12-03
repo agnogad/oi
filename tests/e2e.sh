@@ -1122,6 +1122,24 @@ SCRIPT=f2; out=$(run "$W" --yolo -p "/greet Bob" 2>&1); rc=$?
 check "a custom command expands in the kernel" 'head -1 "$T/f2.rec" | grep -q "Say hello to Bob politely."' "$out"
 check "skills are listed in the system prompt with their path" 'head -1 "$T/f2.rec" | grep -q "demo: Demonstrates skills for the e2e suite (.oi/skills/demo/SKILL.md)"'
 check "a skill loads with read" 'sed -n 2p "$T/f2.rec" | grep -q "Demo skill body"'
+# skills config (shared_roots, exclude) and `oi doctor` skill diagnostics
+WSK="$T/wsk"; SKHOME="$T/skhome"; SKCFG="$T/skcfg"
+mkdir -p "$SKHOME/.agents/skills/shared-one" "$WSK/.oi/skills/local-one" "$WSK/.oi/skills/skip-me" "$WSK/.oi/skills/bad-fm" "$SKCFG/oi"
+printf -- '---\nname: shared-one\ndescription: Shared skill\n---\nbody\n' > "$SKHOME/.agents/skills/shared-one/SKILL.md"
+ln -s /nonexistent/e2e-skill "$SKHOME/.agents/skills/dead-link"
+printf -- '---\nname: local-one\ndescription: Local skill\n---\nbody\n' > "$WSK/.oi/skills/local-one/SKILL.md"
+printf -- '---\nname: skip-me\ndescription: Excluded skill\n---\nbody\n' > "$WSK/.oi/skills/skip-me/SKILL.md"
+printf -- '---\nname: bad-fm\ndescription: Unterminated\n' > "$WSK/.oi/skills/bad-fm/SKILL.md"
+out=$(cd "$WSK" && HOME="$SKHOME" XDG_CONFIG_HOME="$SKCFG" "$OI" doctor 2>&1)
+check "oi doctor reports skill counts, broken symlinks, and bad frontmatter" 'grep -q "skills      3 loaded, 2 issue(s) (shared roots on)" <<<"$out" && grep -q "dead-link: broken symlink -> /nonexistent/e2e-skill" <<<"$out" && grep -q "bad-fm/SKILL.md: unterminated frontmatter" <<<"$out"' "$out"
+echo '{"skills":{"shared_roots":false,"exclude":["skip-me"]}}' > "$SKCFG/oi/config.json"
+out=$(cd "$WSK" && HOME="$SKHOME" XDG_CONFIG_HOME="$SKCFG" "$OI" doctor 2>&1)
+check "skills.shared_roots=false skips .agents/skills and skills.exclude suppresses skills" 'grep -q "skills      1 loaded, 1 excluded, 1 issue(s) (shared roots off)" <<<"$out" && ! grep -q "dead-link" <<<"$out"' "$out"
+mock f2s <<'EOF'
+{"text":"ok"}
+EOF
+SCRIPT=f2s; out=$(HOME="$SKHOME" XDG_CONFIG_HOME="$SKCFG" run "$WSK" --yolo -p "hi" 2>&1)
+check "system prompt honors skills.shared_roots and skills.exclude" 'head -1 "$T/f2s.rec" | grep -q "local-one: Local skill" && ! head -1 "$T/f2s.rec" | grep -q "shared-one" && ! head -1 "$T/f2s.rec" | grep -q "skip-me"' "$out"
 mock f3 <<'EOF'
 {"text":"Summary: greeted Bob."}
 EOF

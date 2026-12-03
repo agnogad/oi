@@ -28,7 +28,25 @@ Review the changes in $1 for correctness bugs. Context: $ARGUMENTS
 
 ## Skills
 
-A skill is a folder with a `SKILL.md` (frontmatter `name` and `description`, then instructions) and any files it uses. oi looks in `~/.agents/skills/`, `~/.config/oi/skills/`, `.agents/skills/` and `.oi/skills/`.
+A skill is a folder with a `SKILL.md` (frontmatter `name` and `description`, then instructions) and any files it uses. By default oi looks in `~/.agents/skills/`, `~/.config/oi/skills/`, `.agents/skills/` and `.oi/skills/` (a later skill replaces an earlier one of the same name).
+
+You can configure skill discovery in `~/.config/oi/config.json`, `.oi/config.json`, or `~/.config/oi/projects.json`:
+
+```json
+{
+  "skills": {
+    "shared_roots": false,
+    "exclude": ["noisy-skill"],
+    "roots": ["~/team-skills", "tools/skills"]
+  }
+}
+```
+
+- `shared_roots`: set to `false` to skip `~/.agents/skills/` and `.agents/skills/`. A repository's `.oi/config.json` may disable shared roots, but cannot re-enable them after your user config disabled them.
+- `exclude`: skill names to suppress across all roots. Exclusions accumulate across config files so a repository cannot clear your exclusions.
+- `roots`: additional skill directories, scanned after the built-in roots. Paths from `.oi/config.json` are restricted to subdirectories inside the project.
+
+Run `oi doctor` to inspect loaded skills, active roots, and any broken symlinks, unreadable targets, missing `SKILL.md` files, or invalid frontmatter.
 
 The system prompt lists each skill's name, description and path, and the model reads its `SKILL.md` when a task matches. You can also run one directly with `/name task`. `/skills` lists them.
 

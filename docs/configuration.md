@@ -44,6 +44,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `budget_usd` | stop a turn once its estimated cost passes this | none |
 | `permissions` | allow, ask and deny rules; see [Permission rules](permissions.md#permission-rules) | |
 | `hooks` | shell commands run during the loop; see [Hooks](hooks.md) | |
+| `skills` | `{"shared_roots": true \| false, "exclude": ["name"], "roots": ["dir"]}`: disable shared `.agents/skills` roots, exclude skills by name, or add extra skill directories; see [Skills](prompts.md#skills). A project `.oi/config.json` cannot re-enable `shared_roots`, remove your exclusions, or add `roots` outside the project | `shared_roots: true` |
 | `web_fetch` | `{"allow_private_dns": true \| false}`: allow hostnames whose DNS resolves to a private IP (for fake-IP / TUN proxies such as Mihomo, Clash, Surge, or Tailscale); literal local, private, and cloud-metadata hosts/IPs stay refused. Read only from your own config | `allow_private_dns: false` |
 | `web_search` | `{"provider": "brave" \| "tavily" \| "exa" \| "searxng" \| "duckduckgo", "url", "api_key"}` | auto |
 

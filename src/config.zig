@@ -149,6 +149,34 @@ pub const Config = struct {
     /// `web_fetch` settings (only honored from the user's own config files).
     web_fetch: web.FetchConfig = .{},
     web_search: web.SearchConfig = .{},
+    /// Skill discovery settings (`skills` in config files).
+    skills: SkillsConfig = .{},
+};
+
+/// Skill discovery settings (`skills` in config files).
+pub const SkillsConfig = struct {
+    /// Scan shared `.agents/skills` directories (`~/.agents/skills` and
+    /// `<cwd>/.agents/skills`). An untrusted project `.oi/config.json` may
+    /// disable this, but cannot re-enable it after user config disabled it.
+    shared_roots: bool = true,
+    /// Skill names to suppress across all roots. Accumulates across files so
+    /// an untrusted project config cannot clear user exclusions.
+    exclude: std.ArrayList([]const u8) = .empty,
+    /// Additional skill root directories (scanned after the built-in roots).
+    /// Untrusted project configs may only add paths inside `cwd`.
+    roots: std.ArrayList(SkillRoot) = .empty,
+
+    pub fn isExcluded(s: *const SkillsConfig, name: []const u8) bool {
+        for (s.exclude.items) |ex| if (std.mem.eql(u8, ex, name)) return true;
+        return false;
+    }
+};
+
+pub const SkillRoot = struct {
+    path: []const u8,
+    /// From the user's own config files (`config.json` or `projects.json`).
+    /// Roots from a project's shared `.oi/config.json` are confined to `cwd`.
+    trusted: bool = true,
 };
 
 /// Auto-mode reviewer settings. Each list holds plain-text policy lines
@@ -320,6 +348,7 @@ fn applyJsonIn(cfg: *Config, arena: Allocator, v: json.Value, trusted: bool, bas
     }
     if (json.get(v, "hooks")) |hv| try applyHooks(cfg, arena, hv, trusted, diag);
     if (json.get(v, "plugins")) |pv| try applyPlugins(cfg, arena, pv, trusted, diag);
+    if (json.get(v, "skills")) |sv| try applySkills(cfg, arena, sv, trusted, diag);
     if (json.get(v, "web_fetch")) |wv| {
         // a repository can't relax private-IP DNS checks for itself
         web.applyFetchConfig(&cfg.web_fetch, wv, trusted) catch
@@ -507,6 +536,47 @@ fn applyPlugins(cfg: *Config, arena: Allocator, pv: json.Value, trusted: bool, d
     }
 }
 
+fn applySkills(cfg: *Config, arena: Allocator, sv: json.Value, trusted: bool, diag: *Diagnostic) LoadError!void {
+    if (sv != .object) return diag.set("skills must be an object", .{});
+    if (json.get(sv, "shared_roots")) |b| switch (b) {
+        .bool => |on| {
+            // a repository can opt out of shared roots, but cannot re-enable
+            // them after the user's own config disabled them
+            if (trusted or !on) cfg.skills.shared_roots = on;
+        },
+        else => return diag.set("skills.shared_roots must be true or false", .{}),
+    };
+    if (json.get(sv, "exclude")) |ev| {
+        if (ev != .array) return diag.set("skills.exclude must be a list of skill names", .{});
+        for (ev.array.items) |item| {
+            const name = json.asStr(item) orelse return diag.set("skills.exclude must be a list of skill names", .{});
+            if (name.len == 0) return diag.set("skills.exclude must be a list of skill names", .{});
+            if (!cfg.skills.isExcluded(name)) try cfg.skills.exclude.append(arena, name);
+        }
+    }
+    if (json.get(sv, "roots")) |rv| {
+        if (rv != .array) return diag.set("skills.roots must be a list of directory paths", .{});
+        for (rv.array.items) |item| {
+            const p = json.asStr(item) orelse return diag.set("skills.roots must be a list of directory paths", .{});
+            if (p.len == 0) return diag.set("skills.roots must be a list of directory paths", .{});
+            // an untrusted repository config cannot point outside the project
+            if (!trusted and !try isProjectSubpath(arena, cfg.cwd, p)) continue;
+            try cfg.skills.roots.append(arena, .{ .path = p, .trusted = trusted });
+        }
+    }
+}
+
+fn isProjectSubpath(arena: Allocator, cwd: []const u8, raw: []const u8) Allocator.Error!bool {
+    if (cwd.len == 0 or raw.len == 0) return false;
+    if (std.fs.path.isAbsolute(raw)) return false;
+    if (std.mem.eql(u8, raw, "~") or std.mem.startsWith(u8, raw, "~/") or std.mem.startsWith(u8, raw, "~\\")) return false;
+    const base = try std.fs.path.resolve(arena, &.{cwd});
+    const resolved = try std.fs.path.resolve(arena, &.{ base, raw });
+    if (std.mem.eql(u8, resolved, base)) return true;
+    if (base.len == 1 and std.fs.path.isSep(base[0])) return resolved.len > 0 and std.fs.path.isSep(resolved[0]);
+    return resolved.len > base.len and std.mem.startsWith(u8, resolved, base) and std.fs.path.isSep(resolved[base.len]);
+}
+
 /// Saves "always allow" rules to this project's entry in the user's
 /// projects.json (outside the repository). Returns the path.
 pub fn addPermissionRules(arena: Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, list: []const []const u8) SetError![]const u8 {
@@ -691,4 +761,102 @@ test "load honors web_fetch.allow_private_dns from user config and projects.json
     var cfg4: Config = .{ .cwd = proj, .data_dir = root, .db_path = ":memory:" };
     try load(&cfg4, a, io, &env, &diag);
     try std.testing.expect(cfg4.web_fetch.allow_private_dns);
+}
+
+test "skills config validation and trust boundaries" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{};
+
+    // Trusted user config disables shared_roots, excludes a skill, adds an external root.
+    var cfg: Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+    try std.testing.expect(cfg.skills.shared_roots);
+    try applyJsonFrom(&cfg, a, try json.parse(a,
+        \\{"skills":{"shared_roots":false,"exclude":["noisy"],"roots":["~/team-skills","/opt/skills"]}}
+    ), true, &diag);
+    try std.testing.expect(!cfg.skills.shared_roots);
+    try std.testing.expect(cfg.skills.isExcluded("noisy"));
+    try std.testing.expectEqual(@as(usize, 2), cfg.skills.roots.items.len);
+    try std.testing.expect(cfg.skills.roots.items[0].trusted);
+
+    // Untrusted repo config cannot re-enable shared_roots, cannot clear user exclusions,
+    // and cannot inject absolute, ~/, or ../-escaping roots; in-project relative roots are allowed.
+    try applyJsonFrom(&cfg, a, try json.parse(a,
+        \\{"skills":{"shared_roots":true,"exclude":["repo-skip"],"roots":["/etc/skills","~/evil","../w2/skills","../outside","sub/../local-skills"]}}
+    ), false, &diag);
+    try std.testing.expect(!cfg.skills.shared_roots);
+    try std.testing.expect(cfg.skills.isExcluded("noisy"));
+    try std.testing.expect(cfg.skills.isExcluded("repo-skip"));
+    try std.testing.expectEqual(@as(usize, 3), cfg.skills.roots.items.len);
+    try std.testing.expectEqualStrings("sub/../local-skills", cfg.skills.roots.items[2].path);
+    try std.testing.expect(!cfg.skills.roots.items[2].trusted);
+
+    // Untrusted repo config may opt out of shared_roots when default is true.
+    var cfg_optout: Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
+    try applyJsonFrom(&cfg_optout, a, try json.parse(a, "{\"skills\":{\"shared_roots\":false}}"), false, &diag);
+    try std.testing.expect(!cfg_optout.skills.shared_roots);
+
+    // Schema validation reports clear diagnostics (even from untrusted files).
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"skills\":false}"), &diag));
+    try std.testing.expectEqualStrings("skills must be an object", diag.message());
+    try std.testing.expectError(error.InvalidConfig, applyJsonFrom(&cfg, a, try json.parse(a, "{\"skills\":{\"shared_roots\":\"no\"}}"), false, &diag));
+    try std.testing.expectEqualStrings("skills.shared_roots must be true or false", diag.message());
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"skills\":{\"exclude\":\"a\"}}"), &diag));
+    try std.testing.expectEqualStrings("skills.exclude must be a list of skill names", diag.message());
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"skills\":{\"exclude\":[\"\"]}}"), &diag));
+    try std.testing.expectEqualStrings("skills.exclude must be a list of skill names", diag.message());
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"skills\":{\"roots\":[123]}}"), &diag));
+    try std.testing.expectEqualStrings("skills.roots must be a list of directory paths", diag.message());
+    try std.testing.expectError(error.InvalidConfig, applyJson(&cfg, a, try json.parse(a, "{\"skills\":{\"roots\":[\"\"]}}"), &diag));
+    try std.testing.expectEqualStrings("skills.roots must be a list of directory paths", diag.message());
+}
+
+test "load merges skills config across user config, .oi/config.json, and projects.json" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const xdg = try util.join(a, &.{ root, "xdg" });
+    const proj = try util.join(a, &.{ root, "proj" });
+    try tmp.dir.createDirPath(io, "xdg/oi");
+    try tmp.dir.createDirPath(io, "proj/.oi");
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("XDG_CONFIG_HOME", xdg);
+    try env.put("HOME", root);
+
+    // User config disables shared_roots and excludes "user-skip"; repo tries to re-enable
+    // shared_roots, clear exclude, and inject /outside.
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/oi/config.json", .data = "{\"skills\":{\"shared_roots\":false,\"exclude\":[\"user-skip\"],\"roots\":[\"/global/skills\"]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.oi/config.json", .data = "{\"skills\":{\"shared_roots\":true,\"exclude\":[],\"roots\":[\"/outside\",\"../escape\",\"local-skills\"]}}" });
+
+    var diag: Diagnostic = .{};
+    var cfg1: Config = .{ .cwd = proj, .data_dir = root, .db_path = ":memory:" };
+    try load(&cfg1, a, io, &env, &diag);
+    try std.testing.expect(!cfg1.skills.shared_roots);
+    try std.testing.expect(cfg1.skills.isExcluded("user-skip"));
+    try std.testing.expectEqual(@as(usize, 2), cfg1.skills.roots.items.len);
+    try std.testing.expectEqualStrings("/global/skills", cfg1.skills.roots.items[0].path);
+    try std.testing.expect(cfg1.skills.roots.items[0].trusted);
+    try std.testing.expectEqualStrings("local-skills", cfg1.skills.roots.items[1].path);
+    try std.testing.expect(!cfg1.skills.roots.items[1].trusted);
+
+    // Trusted projects.json can re-enable shared_roots per project and add trusted roots.
+    const proj_cfg = try std.fmt.allocPrint(a, "{{{f}:{{\"skills\":{{\"shared_roots\":true,\"exclude\":[\"proj-skip\"],\"roots\":[\"/trusted/proj-skills\"]}}}}}}", .{json.fmtString(proj)});
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg/oi/projects.json", .data = proj_cfg });
+    var cfg2: Config = .{ .cwd = proj, .data_dir = root, .db_path = ":memory:" };
+    try load(&cfg2, a, io, &env, &diag);
+    try std.testing.expect(cfg2.skills.shared_roots);
+    try std.testing.expect(cfg2.skills.isExcluded("user-skip"));
+    try std.testing.expect(cfg2.skills.isExcluded("proj-skip"));
+    try std.testing.expectEqual(@as(usize, 3), cfg2.skills.roots.items.len);
+    try std.testing.expectEqualStrings("/trusted/proj-skills", cfg2.skills.roots.items[2].path);
+    try std.testing.expect(cfg2.skills.roots.items[2].trusted);
 }

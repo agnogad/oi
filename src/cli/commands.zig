@@ -283,6 +283,7 @@ pub fn doctor(c: Ctx) !u8 {
     };
     try w.writeAll(if (any_login) "\n" else " none (`oi login codex|grok`)\n");
     try w.print("secrets     {d} value(s) tracked for redaction\n", .{k.secrets.items.items.len});
+    try oi.skills.doctor(k, w);
     try oi.plane.doctor(k, w);
     try w.flush();
     return 0;
