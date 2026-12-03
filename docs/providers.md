@@ -24,10 +24,10 @@ A ChatGPT or Grok subscription works instead of an API key:
 | `codex` | `oi login codex` | ChatGPT Plus, Pro, Business, Enterprise or Edu |
 | `grok` | `oi login grok` | SuperGrok or X Premium |
 
-A browser opens to sign in. In the UI, run `/login codex` (or pick the provider in `/provider`). `oi login grok --device` shows a code to enter on another device, for machines without a browser. `OI_NO_BROWSER=1` only prints the URL.
+A browser opens to sign in. In the UI, run `/login codex` (or pick the provider in `/provider`). On remote, SSH or headless machines without a local browser redirect, pass `--device` (`oi login codex --device` or `oi login grok --device`) to print a URL and one-time code to enter on another device. `OI_NO_BROWSER=1` only prints the browser login URL.
 
 ```sh
-oi login codex
+oi login codex              # or `oi login codex --device` over SSH / headless
 oi -m codex/gpt-6.2-sol
 oi login            # which subscriptions are signed in
 oi usage            # the ChatGPT plan's limits and when they reset

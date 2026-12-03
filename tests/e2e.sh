@@ -121,6 +121,10 @@ kc["login:codex"] = json.dumps(t); json.dump(kc, open(sys.argv[1], "w"))
 EOF
 out=$(srun -m codex/gpt-6.2-sol -p hi 2>&1); rc=$?
 check "a dead refresh token asks for a new login" '[ $rc -ne 0 ] && grep -q "the ChatGPT sign-in has expired: run \`oi login codex\`" <<<"$out"' "$out"
+out=$(srun login codex --device 2>&1); rc=$?
+check "oi login codex --device: code shown, 403/404 pending polls, PKCE exchange, signed in + models" '[ $rc -eq 0 ] && grep -q "http://127.0.0.1:$SPORT/codex/device" <<<"$out" && grep -q "CODEX-5678" <<<"$out" && grep -q "Signed in to ChatGPT" <<<"$out" && grep -q "codex/gpt-e2e" <<<"$out" && grep -q "login:codex" "$SKC" && grep -q "^deviceauth codex usercode client_id=" "$SLOG" && grep -q "^deviceauth codex poll=pending-403" "$SLOG" && grep -q "^deviceauth codex poll=pending-404" "$SLOG" && grep -q "^deviceauth codex poll=ok" "$SLOG" && grep -q "^token codex grant=authorization_code" "$SLOG" && grep -q "^models codex account=acct-e2e" "$SLOG"' "$out$(tail -8 "$SLOG")"
+out=$(srun -m codex/gpt-e2e -p hi 2>&1); rc=$?
+check "codex --device login works for model calls" '[ $rc -eq 0 ] && grep -q "hello from codex" <<<"$out"' "$out"
 kill $SFAKE 2>/dev/null
 
 section "Providers · four wire APIs against a local stand-in"

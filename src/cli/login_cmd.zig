@@ -9,15 +9,16 @@ const sub = oi.subscription;
 
 const usage_text =
     \\usage:
-    \\  oi login codex            sign in with a ChatGPT plan (Plus, Pro, Business, Enterprise, Edu)
-    \\  oi login grok [--device]  sign in with a SuperGrok or X Premium plan; --device prints a
-    \\                            code to enter on another device instead of using a redirect
+    \\  oi login codex [--device] sign in with a ChatGPT plan (Plus, Pro, Business, Enterprise, Edu)
+    \\  oi login grok [--device]  sign in with a SuperGrok or X Premium plan
     \\  oi login                  show which subscriptions are signed in
     \\  oi logout <codex|grok>    sign out and revoke the stored tokens
     \\  oi usage [codex] [--json] show the plan's usage limits
     \\
-    \\A browser opens to sign in (OI_NO_BROWSER=1 only prints the URL). The tokens are
-    \\stored in the OS keychain; models are then available as codex/<model> and grok/<model>.
+    \\A browser opens to sign in (OI_NO_BROWSER=1 only prints the URL). Pass --device on
+    \\headless or remote machines to print a code to enter on another device instead of
+    \\using a loopback redirect. The tokens are stored in the OS keychain; models are then
+    \\available as codex/<model> and grok/<model>.
     \\
 ;
 
@@ -51,6 +52,10 @@ pub fn login(k: *Kernel, a: Allocator, rest: []const []const u8) u8 {
         }
     }
     const kd = kind orelse {
+        if (device) {
+            std.debug.print("oi login: --device requires a subscription (codex or grok)\n", .{});
+            return 2;
+        }
         status(k, a, w);
         return 0;
     };

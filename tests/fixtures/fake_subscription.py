@@ -6,7 +6,9 @@ their OAuth endpoints and their model backends.
                                          loopback redirect_uri with a code
   POST /oauth/token, /oauth2/token       code (PKCE checked), refresh (rotates
                                          the refresh token) and device grants
-  POST /oauth2/device/code               device flow; the first poll is pending
+  POST /oauth2/device/code               Grok device flow; first poll is pending
+  POST /api/accounts/deviceauth/usercode Codex device flow: JSON usercode start
+  POST /api/accounts/deviceauth/token    Codex device poll (403, 404, then code)
   POST /oauth/revoke, /oauth2/revoke     revocation
   GET  /backend-api/codex/models         Codex model list (needs client_version)
   POST /backend-api/codex/responses      Responses SSE; 401 for a stale token
@@ -24,7 +26,7 @@ import base64, hashlib, json, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port, log_path = int(sys.argv[1]), sys.argv[2]
-st = {"n": 0, "valid": set(), "refresh": {}, "codes": {}, "device_polls": 0}
+st = {"n": 0, "valid": set(), "refresh": {}, "codes": {}, "device_polls": 0, "codex_device_polls": 0, "codex_device": {}}
 
 
 def log(line):
@@ -121,9 +123,36 @@ class H(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/oauth/token", "/oauth2/token", "/oauth2/device/code", "/oauth/revoke", "/oauth2/revoke"):
             return self.oauth(path, dict(urllib.parse.parse_qsl(raw.decode())))
+        if path in ("/api/accounts/deviceauth/usercode", "/api/accounts/deviceauth/token"):
+            return self.codex_device(path, json.loads(raw))
         if path in ("/backend-api/codex/responses", "/grok/v1/responses"):
             return self.model_call(path, json.loads(raw))
         self.reply(404, {"error": "not found"})
+
+    def codex_device(self, path, body):
+        if path.endswith("/usercode"):
+            cid = body.get("client_id", "")
+            if not cid:
+                return self.reply(400, {"error": {"code": "invalid_request", "message": "client_id required"}})
+            log(f"deviceauth codex usercode client_id={cid}")
+            st["codex_device"]["da-1"] = ("CODEX-5678", cid)
+            return self.reply(200, {"device_auth_id": "da-1", "user_code": "CODEX-5678", "interval": "1"})
+        got = st["codex_device"].get(body.get("device_auth_id"))
+        if not got or got[0] != body.get("user_code"):
+            return self.reply(400, {"error": {"code": "invalid_request", "message": "unknown device_auth_id or user_code"}})
+        st["codex_device_polls"] += 1
+        if st["codex_device_polls"] == 1:
+            log("deviceauth codex poll=pending-403")
+            return self.reply(403, {"error": {"code": "deviceauth_authorization_unknown", "message": "pending"}})
+        if st["codex_device_polls"] == 2:
+            log("deviceauth codex poll=pending-404")
+            return self.reply(404, {"error": {"message": "not ready"}})
+        verifier = "codex-device-verifier-0123456789abcdef"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        code = f"dcode-{len(st['codes'])}"
+        st["codes"][code] = ("codex", challenge, f"http://127.0.0.1:{port}/deviceauth/callback")
+        log("deviceauth codex poll=ok")
+        return self.reply(200, {"authorization_code": code, "code_challenge": challenge, "code_verifier": verifier})
 
     def oauth(self, path, f):
         kind = "codex" if path.startswith("/oauth/") else "grok"

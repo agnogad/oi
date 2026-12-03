@@ -5,7 +5,8 @@
 //!  * `oi login codex|grok` runs authorization code + PKCE through a
 //!    loopback redirect: http://localhost:1455/auth/callback for Codex (the
 //!    port its client registers), http://127.0.0.1:<port>/callback for Grok.
-//!    `oi login grok --device` uses the device flow instead.
+//!    `oi login codex --device` and `oi login grok --device` use the device
+//!    flow instead.
 //!  * Tokens live in the OS keychain as `login:codex` and `login:grok`.
 //!    Model calls refresh them shortly before they expire, or once after a
 //!    401. Refresh tokens rotate, so a process mutex and a lock file keep
@@ -106,6 +107,7 @@ const codex_info: Info = .{
     .authorize_path = "/oauth/authorize",
     .token_path = "/oauth/token",
     .revoke_path = "/oauth/revoke",
+    .device_path = "/api/accounts/deviceauth/usercode",
     .client_id = "app_EMoamEEZ73f0CkXaXp7hrann",
     .scope = "openid profile email offline_access",
     .authorize_extra = &.{
@@ -258,6 +260,24 @@ pub fn applyTokens(a: Allocator, kind: Kind, l: *Login, v: json.Value, now_s: i6
     return null;
 }
 
+fn errorParts(v: json.Value) struct { code: []const u8, desc: []const u8 } {
+    var code = json.str(v, "error");
+    var desc = json.str(v, "error_description");
+    if (json.get(v, "error")) |eo| {
+        if (code.len == 0) code = json.str(eo, "code");
+        if (desc.len == 0) desc = json.str(eo, "message");
+    }
+    if (desc.len == 0) desc = json.str(v, "detail");
+    return .{ .code = code, .desc = desc };
+}
+
+fn formatEndpointError(a: Allocator, label: []const u8, r: mhttp.Reply, v: json.Value) []const u8 {
+    const p = errorParts(v);
+    if (p.code.len > 0) return std.fmt.allocPrint(a, "{s}: {s}{s}{s}", .{ label, p.code, if (p.desc.len > 0) ": " else "", p.desc }) catch "request failed";
+    if (p.desc.len > 0) return std.fmt.allocPrint(a, "{s}: {s}", .{ label, p.desc }) catch "request failed";
+    return std.fmt.allocPrint(a, "{s}: {s}", .{ label, r.describe(a) }) catch "request failed";
+}
+
 /// POSTs a form to the token endpoint. The parsed JSON body or an error.
 fn tokenPost(k: *Kernel, a: Allocator, url: []const u8, pairs: []const [2][]const u8) Outcome(json.Value) {
     const body = mhttp.form(a, pairs) catch return .{ .err = "out of memory" };
@@ -269,18 +289,7 @@ fn tokenPost(k: *Kernel, a: Allocator, url: []const u8, pairs: []const [2][]cons
     });
     if (r.net_err.len > 0) return .{ .err = std.fmt.allocPrint(a, "token endpoint: {s}", .{r.net_err}) catch "token request failed" };
     const v = json.parseOrNull(a, r.body) orelse json.emptyObject();
-    if (!r.ok()) {
-        var e = json.str(v, "error");
-        if (e.len == 0) if (json.get(v, "error")) |eo| {
-            e = json.str(eo, "code");
-        };
-        var desc = json.str(v, "error_description");
-        if (desc.len == 0) if (json.get(v, "error")) |eo| {
-            desc = json.str(eo, "message");
-        };
-        if (e.len > 0) return .{ .err = std.fmt.allocPrint(a, "token endpoint: {s}{s}{s}", .{ e, if (desc.len > 0) ": " else "", desc }) catch "token request failed" };
-        return .{ .err = std.fmt.allocPrint(a, "token endpoint: {s}", .{r.describe(a)}) catch "token request failed" };
-    }
+    if (!r.ok()) return .{ .err = formatEndpointError(a, "token endpoint", r, v) };
     return .{ .ok = v };
 }
 
@@ -534,9 +543,139 @@ fn store(k: *Kernel, a: Allocator, kind: Kind, v: json.Value) Outcome(Login) {
     return .{ .ok = l };
 }
 
-/// The device flow (`oi login grok --device`): prints a code to enter on
+/// Reads an integer field that may arrive as a JSON number or a decimal string
+/// (OpenAI's deviceauth endpoint encodes `interval` as a string like `"5"`).
+fn parseIntLike(v: json.Value, key: []const u8, default: i64) i64 {
+    const x = json.get(v, key) orelse return default;
+    return switch (x) {
+        .integer => |n| n,
+        .float => |f| if (std.math.isFinite(f)) @intFromFloat(std.math.clamp(f, -9e18, 9e18)) else default,
+        .number_string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch default,
+        .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch default,
+        else => default,
+    };
+}
+
+const CodexUserCode = struct {
+    device_auth_id: []const u8,
+    user_code: []const u8,
+    interval: i64,
+    expires_in: i64,
+};
+
+fn parseCodexUserCode(a: Allocator, r: mhttp.Reply) Outcome(CodexUserCode) {
+    if (r.net_err.len > 0) return .{ .err = std.fmt.allocPrint(a, "device authorization endpoint: {s}", .{r.net_err}) catch "device authorization request failed" };
+    const v = json.parseOrNull(a, r.body) orelse json.emptyObject();
+    if (!r.ok()) {
+        if (r.status == 404) return .{ .err = "device code login is not enabled for this ChatGPT server; run `oi login codex` or enable device code sign-in in ChatGPT security settings" };
+        return .{ .err = formatEndpointError(a, "device authorization endpoint", r, v) };
+    }
+    const device_auth_id = json.str(v, "device_auth_id");
+    const user_code = json.strOr(v, "user_code", json.str(v, "usercode"));
+    if (device_auth_id.len == 0 or user_code.len == 0) return .{ .err = "the device authorization endpoint returned no device_auth_id or user_code" };
+    return .{ .ok = .{
+        .device_auth_id = device_auth_id,
+        .user_code = user_code,
+        .interval = @max(parseIntLike(v, "interval", 5), 1),
+        .expires_in = @max(parseIntLike(v, "expires_in", 900), 60),
+    } };
+}
+
+const CodexPoll = union(enum) {
+    ok: struct { code: []const u8, verifier: []const u8 },
+    pending,
+    slow_down,
+    err: []const u8,
+};
+
+fn parseCodexPoll(a: Allocator, r: mhttp.Reply) CodexPoll {
+    if (r.net_err.len > 0) return .{ .err = std.fmt.allocPrint(a, "device authorization endpoint: {s}", .{r.net_err}) catch "device authorization request failed" };
+    const v = json.parseOrNull(a, r.body) orelse json.emptyObject();
+    if (r.ok()) {
+        const code = json.str(v, "authorization_code");
+        const verifier = json.str(v, "code_verifier");
+        if (code.len == 0 or verifier.len == 0) return .{ .err = "the device authorization endpoint returned no authorization_code or code_verifier" };
+        return .{ .ok = .{ .code = code, .verifier = verifier } };
+    }
+    const p = errorParts(v);
+    if (eql(u8, p.code, "slow_down") or r.status == 429) return .slow_down;
+    if (eql(u8, p.code, "expired_token")) return .{ .err = "the device code expired before the sign-in finished" };
+    if (eql(u8, p.code, "access_denied")) {
+        return .{ .err = if (p.desc.len > 0)
+            std.fmt.allocPrint(a, "authorization denied: {s}", .{p.desc}) catch "authorization denied"
+        else
+            "authorization denied" };
+    }
+    if (r.status == 403 or r.status == 404 or eql(u8, p.code, "authorization_pending")) return .pending;
+    return .{ .err = formatEndpointError(a, "device authorization endpoint", r, v) };
+}
+
+/// The device flow (`oi login codex|grok --device`): prints a code to enter on
 /// another device, then polls. Blocking.
 pub fn loginDevice(k: *Kernel, a: Allocator, kind: Kind, w: *Io.Writer) Outcome(Login) {
+    return switch (kind) {
+        .codex => loginDeviceCodex(k, a, w),
+        .grok => loginDeviceOAuth(k, a, kind, w),
+    };
+}
+
+/// OpenAI Codex CLI device-code flow: JSON usercode request -> poll JSON token
+/// endpoint (403/404 = pending) -> exchange authorization_code + code_verifier
+/// at /oauth/token with redirect_uri={issuer}/deviceauth/callback.
+fn loginDeviceCodex(k: *Kernel, a: Allocator, w: *Io.Writer) Outcome(Login) {
+    const inf = Kind.codex.info();
+    const usercode_url = endpoint(a, k.env, .codex, inf.device_path) catch return .{ .err = "out of memory" };
+    const start_body = std.fmt.allocPrint(a, "{{\"client_id\":{f}}}", .{json.fmtString(inf.client_id)}) catch return .{ .err = "out of memory" };
+    const uc = switch (parseCodexUserCode(a, mhttp.fetch(k, a, .{
+        .url = usercode_url,
+        .body = start_body,
+        .timeout_ms = token_timeout_ms,
+    }))) {
+        .ok => |u| u,
+        .err => |e| return .{ .err = e },
+    };
+    const verify_url = endpoint(a, k.env, .codex, "/codex/device") catch return .{ .err = "out of memory" };
+    w.print("To sign in to {s}, open\n\n  {s}\n\nand enter the code {s}\n\nWaiting for the sign-in ...\n", .{ inf.name, verify_url, uc.user_code }) catch {};
+    w.flush() catch {};
+
+    const poll_url = endpoint(a, k.env, .codex, "/api/accounts/deviceauth/token") catch return .{ .err = "out of memory" };
+    const poll_body = std.fmt.allocPrint(a, "{{\"device_auth_id\":{f},\"user_code\":{f}}}", .{ json.fmtString(uc.device_auth_id), json.fmtString(uc.user_code) }) catch return .{ .err = "out of memory" };
+    var interval = uc.interval;
+    const deadline = oauth.nowS(k.io) + uc.expires_in;
+    const auth = while (true) {
+        const r = mhttp.fetch(k, a, .{
+            .url = poll_url,
+            .body = poll_body,
+            .timeout_ms = token_timeout_ms,
+        });
+        switch (parseCodexPoll(a, r)) {
+            .ok => |got| break got,
+            .pending => {},
+            .slow_down => interval += 5,
+            .err => |e| return .{ .err = e },
+        }
+        const remaining = deadline - oauth.nowS(k.io);
+        if (remaining <= 0) return .{ .err = "the device code expired before the sign-in finished" };
+        k.io.sleep(.fromSeconds(@min(interval, remaining)), .awake) catch return .{ .err = "cancelled" };
+    };
+
+    const token_url = endpoint(a, k.env, .codex, inf.token_path) catch return .{ .err = "out of memory" };
+    const callback_url = endpoint(a, k.env, .codex, "/deviceauth/callback") catch return .{ .err = "out of memory" };
+    const v = switch (tokenPost(k, a, token_url, &.{
+        .{ "grant_type", "authorization_code" },
+        .{ "code", auth.code },
+        .{ "redirect_uri", callback_url },
+        .{ "client_id", inf.client_id },
+        .{ "code_verifier", auth.verifier },
+    })) {
+        .ok => |v| v,
+        .err => |e| return .{ .err = e },
+    };
+    return store(k, a, .codex, v);
+}
+
+/// Standard RFC 8628 device authorization flow (Grok).
+fn loginDeviceOAuth(k: *Kernel, a: Allocator, kind: Kind, w: *Io.Writer) Outcome(Login) {
     const inf = kind.info();
     if (inf.device_path.len == 0) return .{ .err = std.fmt.allocPrint(a, "{s} has no device login; run `oi login {s}` (it prints a URL you can open anywhere, but the redirect must reach this machine)", .{ inf.name, inf.id }) catch "no device login" };
     const url = endpoint(a, k.env, kind, inf.device_path) catch return .{ .err = "out of memory" };
@@ -860,4 +999,98 @@ test humanSpan {
     try std.testing.expectEqualStrings("7d", humanSpan(&b, 604800));
     try std.testing.expectEqualStrings("1h52m", humanSpan(&b, 6728));
     try std.testing.expectEqualStrings("3d4h", humanSpan(&b, 276269));
+}
+
+test "codex device usercode parsing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // OpenAI returns interval as a decimal string and omits expires_in.
+    const ok_str = parseCodexUserCode(a, .{
+        .status = 200,
+        .body = "{\"device_auth_id\":\"da-1\",\"user_code\":\"ABCD-1234\",\"interval\":\"5\"}",
+    });
+    try std.testing.expectEqualStrings("da-1", ok_str.ok.device_auth_id);
+    try std.testing.expectEqualStrings("ABCD-1234", ok_str.ok.user_code);
+    try std.testing.expectEqual(@as(i64, 5), ok_str.ok.interval);
+    try std.testing.expectEqual(@as(i64, 900), ok_str.ok.expires_in);
+
+    // Supports `usercode` alias, integer interval, and clamps minimums.
+    const ok_alias = parseCodexUserCode(a, .{
+        .status = 200,
+        .body = "{\"device_auth_id\":\"da-2\",\"usercode\":\"WXYZ-9999\",\"interval\":0,\"expires_in\":10}",
+    });
+    try std.testing.expectEqualStrings("WXYZ-9999", ok_alias.ok.user_code);
+    try std.testing.expectEqual(@as(i64, 1), ok_alias.ok.interval);
+    try std.testing.expectEqual(@as(i64, 60), ok_alias.ok.expires_in);
+
+    // Missing interval falls back to 5s.
+    const ok_default = parseCodexUserCode(a, .{
+        .status = 200,
+        .body = "{\"device_auth_id\":\"da-3\",\"user_code\":\"CODE-1\"}",
+    });
+    try std.testing.expectEqual(@as(i64, 5), ok_default.ok.interval);
+
+    // 404 reports disabled device code login clearly.
+    const disabled = parseCodexUserCode(a, .{ .status = 404, .body = "{\"detail\":\"not found\"}" });
+    try std.testing.expect(std.mem.find(u8, disabled.err, "not enabled") != null);
+
+    // Other non-2xx extracts structured message.
+    const bad = parseCodexUserCode(a, .{ .status = 403, .body = "{\"error\":{\"message\":\"workspace disabled\"}}" });
+    try std.testing.expect(std.mem.find(u8, bad.err, "workspace disabled") != null);
+
+    // Missing required fields.
+    const incomplete = parseCodexUserCode(a, .{ .status = 200, .body = "{\"device_auth_id\":\"da-1\"}" });
+    try std.testing.expect(std.mem.find(u8, incomplete.err, "device_auth_id") != null);
+
+    // Network error.
+    const net = parseCodexUserCode(a, .{ .net_err = "timed out after 30s" });
+    try std.testing.expect(std.mem.find(u8, net.err, "timed out after 30s") != null);
+}
+
+test "codex device poll classification" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 200 with authorization_code + code_verifier succeeds.
+    const ok = parseCodexPoll(a, .{
+        .status = 200,
+        .body = "{\"authorization_code\":\"ac-1\",\"code_challenge\":\"ch-1\",\"code_verifier\":\"cv-1\"}",
+    });
+    try std.testing.expectEqualStrings("ac-1", ok.ok.code);
+    try std.testing.expectEqualStrings("cv-1", ok.ok.verifier);
+
+    // 200 missing code_verifier fails.
+    const bad_ok = parseCodexPoll(a, .{ .status = 200, .body = "{\"authorization_code\":\"ac-1\"}" });
+    try std.testing.expect(bad_ok == .err);
+
+    // 403 and 404 mean authorization pending.
+    try std.testing.expect(parseCodexPoll(a, .{
+        .status = 403,
+        .body = "{\"error\":{\"code\":\"deviceauth_authorization_unknown\",\"message\":\"pending\"}}",
+    }) == .pending);
+    try std.testing.expect(parseCodexPoll(a, .{ .status = 404, .body = "" }) == .pending);
+    try std.testing.expect(parseCodexPoll(a, .{ .status = 400, .body = "{\"error\":\"authorization_pending\"}" }) == .pending);
+
+    // 429 or slow_down asks caller to back off.
+    try std.testing.expect(parseCodexPoll(a, .{ .status = 429, .body = "" }) == .slow_down);
+    try std.testing.expect(parseCodexPoll(a, .{ .status = 400, .body = "{\"error\":\"slow_down\"}" }) == .slow_down);
+
+    // expired_token and access_denied terminate cleanly.
+    const expired = parseCodexPoll(a, .{ .status = 400, .body = "{\"error\":\"expired_token\"}" });
+    try std.testing.expect(std.mem.find(u8, expired.err, "expired") != null);
+
+    const denied = parseCodexPoll(a, .{ .status = 403, .body = "{\"error\":\"access_denied\",\"error_description\":\"user cancelled\"}" });
+    try std.testing.expect(std.mem.find(u8, denied.err, "denied") != null);
+    try std.testing.expect(std.mem.find(u8, denied.err, "user cancelled") != null);
+
+    // Unexpected 500 surfaces an error.
+    const fail = parseCodexPoll(a, .{ .status = 500, .body = "internal error" });
+    try std.testing.expect(std.mem.find(u8, fail.err, "HTTP 500") != null);
+
+    // Network error surfaces cleanly.
+    const net = parseCodexPoll(a, .{ .net_err = "cancelled" });
+    try std.testing.expect(std.mem.find(u8, net.err, "cancelled") != null);
 }
