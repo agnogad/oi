@@ -105,6 +105,11 @@ note: []const u8 = "",
 failures: std.AutoHashMapUnmanaged(u64, u8) = .empty,
 /// Why the turn ends after its wrap-up step.
 wrap_reason: []const u8 = "max_steps",
+/// Monotonic start time of the turn, for elapsed-time signals.
+started_ms: i64 = 0,
+/// One-shot resource warnings already sent to the model this turn.
+warned_steps: bool = false,
+warned_budget: bool = false,
 /// Calls are being started: a call that settles meanwhile only marks its
 /// slot (the starting loop picks up what it unblocked).
 dispatching: bool = false,
@@ -144,6 +149,7 @@ pub fn start(k: *Kernel, scope: *Scope, opts: Options) Error!*Turn {
         .k = k,
         .scope = scope,
         .max_steps = if (scope.max_steps > 0) scope.max_steps else k.cfg.max_steps,
+        .started_ms = util.monoMs(k.io),
         .step_arena = .init(k.gpa),
         .keep = .init(k.gpa),
         .on_done = opts.on_done,
@@ -327,6 +333,32 @@ fn beginStep(t: *Turn) void {
         defer scratch.deinit();
         _ = k.store.append(scratch.allocator(), s.sid, "steer", "{\"text\":\"Step budget reached. Do not call any more tools. Write your final report now: what you found, what you changed, and what is unfinished.\"}", .{}) catch {};
     }
+    if (!t.wrap_up and t.step > 0) {
+        if (!t.warned_steps and t.max_steps >= 2) {
+            const remaining = t.max_steps - t.step;
+            if (remaining <= stepWarnThreshold(t.max_steps)) {
+                t.warned_steps = true;
+                var dbuf: [32]u8 = undefined;
+                const elapsed = util.humanDuration(&dbuf, util.monoMs(k.io) - t.started_ms);
+                var nbuf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&nbuf, "Step {d} of {d} ({d} remaining including this step, {s} elapsed). Plan to finish and verify your work before the step limit.", .{ t.step + 1, t.max_steps, remaining, elapsed })) |msg| {
+                    t.addNote(msg);
+                } else |_| {}
+            }
+        }
+        if (!t.warned_budget and k.cfg.budget_usd > 0) {
+            const cost = rootCost(s);
+            if (cost >= k.cfg.budget_usd * 0.8) {
+                t.warned_budget = true;
+                var dbuf: [32]u8 = undefined;
+                const elapsed = util.humanDuration(&dbuf, util.monoMs(k.io) - t.started_ms);
+                var nbuf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&nbuf, "Cost budget: ${d:.2} of ${d:.2} used ({s} elapsed). Wrap up and verify your work before the limit is reached.", .{ cost, k.cfg.budget_usd, elapsed })) |msg| {
+                    t.addNote(msg);
+                } else |_| {}
+            }
+        }
+    }
     _ = t.step_arena.reset(.retain_capacity);
     t.res = .{};
     const a = t.step_arena.allocator();
@@ -334,6 +366,12 @@ fn beginStep(t: *Turn) void {
     t.estimate = agent.estimateInput(k, a, s, t.path);
     if (agent.needsCompaction(k, a, s, t.path, t.estimate)) return t.startCompaction(.cached);
     t.startModel();
+}
+
+/// Steps remaining (including the current step) at which the model gets a
+/// one-shot wrap-up warning (~20% of max_steps, capped at 10).
+pub fn stepWarnThreshold(max_steps: u32) u32 {
+    return @min(@max(@as(u32, 1), max_steps / 5), 10);
 }
 
 /// Cost so far of the agent tree this scope belongs to: every running turn
@@ -365,7 +403,7 @@ fn startCompaction(t: *Turn, mode: agent.CompactMode) void {
     // summary would not fit the window, or the provider just refused the
     // history as too long, summarize a condensed transcript instead.
     var m = mode;
-    if (m == .cached and !context.fits(s.model, t.estimate + 2000, context.summary_max_tokens)) m = .condensed;
+    if (m == .cached and !context.fits(s.model, t.estimate + 2000, llm.outputLimit(k, s.model, context.summary_max_tokens))) m = .condensed;
     t.compact_mode = m;
     // after a rejection, stay well below the size the provider refused
     const cap = @divTrunc(t.rejected_tokens, 2);
@@ -903,4 +941,13 @@ test lowerEffort {
     try std.testing.expectEqualStrings("low", lowerEffort("medium").?);
     try std.testing.expectEqual(@as(?[]const u8, null), lowerEffort("low"));
     try std.testing.expectEqual(@as(?[]const u8, null), lowerEffort("bogus"));
+}
+
+test stepWarnThreshold {
+    try std.testing.expectEqual(@as(u32, 10), stepWarnThreshold(200));
+    try std.testing.expectEqual(@as(u32, 10), stepWarnThreshold(50));
+    try std.testing.expectEqual(@as(u32, 8), stepWarnThreshold(40));
+    try std.testing.expectEqual(@as(u32, 2), stepWarnThreshold(10));
+    try std.testing.expectEqual(@as(u32, 1), stepWarnThreshold(5));
+    try std.testing.expectEqual(@as(u32, 1), stepWarnThreshold(2));
 }

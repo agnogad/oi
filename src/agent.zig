@@ -49,7 +49,7 @@ pub const TurnResult = struct {
 
 pub const base_prompt =
     \\You are oi, a coding agent working in the user's repository through a terminal harness.
-    \\Work autonomously: inspect the code, make focused changes, and verify them (build, run, test) before you report back. Prefer the edit tool for changes to existing files. Keep the final reply short: what changed, how you verified it, anything left open.
+    \\Work autonomously: inspect the code, make focused changes, and verify them (build, run, test) before you report back. Use edit/write for file changes so diffs can be reviewed and rewound. Keep the final reply short: what changed, how you verified it, anything left open.
 ;
 
 pub const subagent_prompt =
@@ -585,6 +585,14 @@ pub fn needsCompaction(k: *const Kernel, a: Allocator, s: *const Scope, path: []
     return context.minimalCut(path, vis.start) > vis.start;
 }
 
+/// Caps compaction reasoning effort at "medium" so high/xhigh/max turns
+/// don't spend the summary output budget on reasoning alone.
+pub fn compactEffort(effort: []const u8) []const u8 {
+    const eql = std.mem.eql;
+    if (eql(u8, effort, "none") or eql(u8, effort, "minimal") or eql(u8, effort, "low") or eql(u8, effort, "medium")) return effort;
+    return "medium";
+}
+
 /// The summary request. A cached request has the same system prompt, tools
 /// and history as the loop's own requests, with the instruction appended,
 /// so it reads the cached prefix instead of paying for the conversation
@@ -610,7 +618,7 @@ pub fn compactionRequest(k: *Kernel, a: Allocator, s: *Scope, path: []const Even
         .tools = json.emptyArray(a),
         .max_tokens = context.summary_max_tokens,
         .model = s.model,
-        .effort = s.effort,
+        .effort = compactEffort(s.effort),
         .fast = s.fast,
         .cache_key = s.cache_key,
         .agent = s.agent,
@@ -709,9 +717,9 @@ pub fn systemPrompt(k: *Kernel, a: Allocator, s_in: *Scope) Allocator.Error![]co
 fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
     try w.writeAll(if (s.isRoot()) base_prompt else subagent_prompt);
     try w.writeAll("\n\n" ++ gate.taint_policy);
-    try w.writeAll("\n\nUse grep and glob to search the code; use bash for builds, tests and git.");
+    try w.writeAll("\n\nUse grep/glob to search (respects .gitignore and permissions); bash for builds, tests, git.");
     if (k.ext != null) {
-        try w.writeAll(" Only a few tools are loaded up front. Call tool_search to discover more (web_fetch and web_search, plugin and MCP tools); found tools become callable on your next turn. Use codemode to chain several tool calls, loops, or filtering in one step.");
+        try w.writeAll(" Call tool_search to load more tools (web, plugin, MCP; callable next turn). Use codemode to chain calls, loop, or filter output in one step.");
     }
     // The date is the session's start date, not today's: the system prompt
     // sits at the front of the cached prefix and must not change mid-session.
@@ -735,6 +743,10 @@ fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
     // tell the model when the bash tool isn't plain Unix bash (Windows, OI_SHELL, or sh fallback)
     const sh = platform.shellName(a, k.io, k.env);
     if (builtin.os.tag == .windows or !std.mem.eql(u8, sh, "bash")) try w.print("shell: {s}\n", .{sh});
+    const max_steps = if (s.max_steps > 0) s.max_steps else k.cfg.max_steps;
+    try w.print("limits: max_steps={d}", .{max_steps});
+    if (k.cfg.budget_usd > 0) try w.print(", budget=${d:.2}", .{k.cfg.budget_usd});
+    try w.writeByte('\n');
     try w.writeAll("</env>");
 
     const agents = [_][]const u8{
@@ -769,7 +781,7 @@ fn osName() []const u8 {
 /// refuses what it may not call).
 pub fn activeTools(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) Allocator.Error!json.Value {
     const ps = promptScope(s);
-    var list = json.parse(a, tools.schema) catch return error.OutOfMemory; // the schema is a valid literal
+    var list = try tools.coreSchemas(a, k.cfg.bash_timeout_ms);
     try json.push(&list, json.parse(a, search.grep_schema) catch return error.OutOfMemory);
     try json.push(&list, json.parse(a, search.glob_schema) catch return error.OutOfMemory);
     if (subagent.offered(k, ps)) try json.push(&list, try subagent.toolSchema(k, a));
@@ -801,4 +813,16 @@ test buildMessages {
     const results = json.arr(items[2], "content");
     try std.testing.expectEqual(@as(usize, 2), results.len);
     try std.testing.expect(json.boolean(results[1], "is_error"));
+}
+
+test compactEffort {
+    const t = std.testing;
+    try t.expectEqualStrings("none", compactEffort("none"));
+    try t.expectEqualStrings("minimal", compactEffort("minimal"));
+    try t.expectEqualStrings("low", compactEffort("low"));
+    try t.expectEqualStrings("medium", compactEffort("medium"));
+    try t.expectEqualStrings("medium", compactEffort("high"));
+    try t.expectEqualStrings("medium", compactEffort("xhigh"));
+    try t.expectEqualStrings("medium", compactEffort("max"));
+    try t.expectEqualStrings("medium", compactEffort(""));
 }

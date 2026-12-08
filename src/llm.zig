@@ -282,10 +282,21 @@ pub fn openCodeSessionHeader(a: Allocator, w: *WireRequest, m: catalog.Model, re
     if (session.len > 0) try w.header(a, "x-opencode-session", session);
 }
 
-/// The output limit for `m`: `requested` (0 = the configured max_tokens),
-/// within the model's own limit.
+/// Fallback output limit when neither `max_tokens` nor the model catalog sets one.
+pub const default_max_tokens: u32 = 64000;
+
+/// The output limit for `m`: `requested` (0 = the configured max_tokens, or
+/// when that is 0, the model's own max_output with a 64000 fallback), clamped
+/// to the model's own limit when known.
 pub fn outputLimit(k: *const Kernel, m: catalog.Model, requested: u32) u32 {
-    var n = if (requested > 0) requested else k.cfg.max_tokens;
+    var n = if (requested > 0)
+        requested
+    else if (k.cfg.max_tokens > 0)
+        k.cfg.max_tokens
+    else if (m.max_output > 0)
+        m.max_output
+    else
+        default_max_tokens;
     if (m.max_output > 0) n = @min(n, m.max_output);
     return n;
 }
@@ -854,4 +865,21 @@ test retryDelayMs {
     try std.testing.expect(d >= 7000 and d <= 8400);
     // too long to wait for
     try std.testing.expectEqual(@as(?i64, null), retryDelayMs(io, 1, 10 * 60_000));
+}
+
+test outputLimit {
+    const t = std.testing;
+    var k: Kernel = undefined;
+    k.cfg = .{ .cwd = ".", .data_dir = ".", .db_path = ":memory:" };
+    const opus: catalog.Model = .{ .provider = "anthropic", .id = "claude-opus-5-5", .max_output = 128000 };
+    const unknown: catalog.Model = .{ .provider = "ollama", .id = "qwen", .max_output = 0 };
+    // default (cfg.max_tokens == 0) uses model's max_output, falling back to 64000
+    try t.expectEqual(@as(u32, 128000), outputLimit(&k, opus, 0));
+    try t.expectEqual(@as(u32, default_max_tokens), outputLimit(&k, unknown, 0));
+    // explicit cfg cap is respected and clamped to model's max_output
+    k.cfg.max_tokens = 32000;
+    try t.expectEqual(@as(u32, 32000), outputLimit(&k, opus, 0));
+    try t.expectEqual(@as(u32, 128000), outputLimit(&k, opus, 128000));
+    k.cfg.max_tokens = 256000;
+    try t.expectEqual(@as(u32, 128000), outputLimit(&k, opus, 0));
 }

@@ -28,8 +28,8 @@ const eql = std.mem.eql;
 pub const image_tokens: i64 = 1600;
 /// Recent context a compaction keeps verbatim, at most.
 pub const keep_tokens: i64 = 20_000;
-/// The summary's own output budget.
-pub const summary_max_tokens: u32 = 16_000;
+/// The summary's own output budget (sized for reasoning models with always-on thinking).
+pub const summary_max_tokens: u32 = 32_000;
 /// User messages carried verbatim across compactions: the newest ones,
 /// each cut to `user_message_bytes`.
 pub const max_user_messages = 8;

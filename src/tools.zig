@@ -58,9 +58,25 @@ pub const schema =
     \\{"name":"read","description":"Read a text file (returns numbered lines), view an image, PDF or audio file, or list a directory. Use offset/limit (1-based lines) for large files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}},
     \\{"name":"write","description":"Create or overwrite a file with the given content. Parent directories are created.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
     \\{"name":"edit","description":"Replace an exact string in a file. old_string must match exactly once unless replace_all is true. Read the file first.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
-    \\{"name":"bash","description":"Run a shell command in the workspace. Returns combined stdout/stderr and the exit code. When the OS sandbox is on (see <env>), writes are limited to the workspace and temp dirs: list any other existing directory the command must write to in write_paths (the call is then reviewed like a write there). Set run_in_background for servers and watchers: it returns a shell id at once; read its output with bash_output and stop it with bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"},"run_in_background":{"type":"boolean"},"write_paths":{"type":"array","items":{"type":"string"},"description":"directories outside the workspace the command writes to"}},"required":["command"]}}
+    \\{"name":"bash","description":"Run a shell command in the workspace. Returns combined stdout/stderr and the exit code. When the OS sandbox is on (see <env>), writes are limited to the workspace and temp dirs: list any other existing directory the command must write to in write_paths (the call is then reviewed like a write there). Set run_in_background for servers and watchers: it returns a shell id at once; read its output with bash_output and stop it with bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"ms (default 120000, max 1800000)"},"run_in_background":{"type":"boolean"},"write_paths":{"type":"array","items":{"type":"string"},"description":"directories outside the workspace the command writes to"}},"required":["command"]}}
     \\]
 ;
+
+/// Turn-1 core tool schemas with the configured default bash timeout reflected.
+pub fn coreSchemas(a: Allocator, bash_timeout_ms: u32) Allocator.Error!json.Value {
+    const list = json.parse(a, schema) catch return error.OutOfMemory;
+    if (bash_timeout_ms == 120_000) return list;
+    for (json.items(list)) |*t| {
+        if (!std.mem.eql(u8, json.str(t.*, "name"), "bash")) continue;
+        const is = t.object.getPtr("input_schema") orelse break;
+        const props = is.object.getPtr("properties") orelse break;
+        const tm = props.object.getPtr("timeout_ms") orelse break;
+        const desc = try std.fmt.allocPrint(a, "ms (default {d}, max 1800000)", .{bash_timeout_ms});
+        try tm.object.put(a, "description", .{ .string = desc });
+        break;
+    }
+    return list;
+}
 
 /// What a file tool needs to resolve paths.
 pub const Env = struct {
@@ -295,7 +311,8 @@ pub fn bash(a: Allocator, bp: BashParams) Output {
     var out: Capture = .{};
     var timed_out = false;
     var cancelled = false;
-    const deadline = util.monoMs(io) + bp.timeout_ms;
+    const start_ms = util.monoMs(io);
+    const deadline = start_ms + bp.timeout_ms;
 
     var mr_buf: Io.File.MultiReader.Buffer(n_streams) = undefined;
     var mr: Io.File.MultiReader = undefined;
@@ -337,6 +354,12 @@ pub fn bash(a: Allocator, bp: BashParams) Output {
         else => -1,
     } else -1;
     const sep = if (text.len > 0 and text[text.len - 1] != '\n') "\n" else "";
+    const elapsed_ms = util.monoMs(io) - start_ms;
+    if (elapsed_ms >= 1000) {
+        var dbuf: [32]u8 = undefined;
+        const dur = util.humanDuration(&dbuf, elapsed_ms);
+        return .{ .content = std.fmt.allocPrint(a, "{s}{s}[exit code {d} · {s}]", .{ text, sep, code, dur }) catch text, .is_error = code != 0 };
+    }
     return .{ .content = std.fmt.allocPrint(a, "{s}{s}[exit code {d}]", .{ text, sep, code }) catch text, .is_error = code != 0 };
 }
 
@@ -407,4 +430,13 @@ test "read stays within its budget" {
     // the next read starts where this one stopped
     const shown = std.mem.countScalar(u8, r.content, '\n') - 1;
     try std.testing.expect(std.mem.find(u8, footer, try std.fmt.allocPrint(a, "continue with offset={d}]", .{shown + 1})) != null);
+}
+
+test coreSchemas {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const list = try coreSchemas(a, 45_000);
+    const s = try json.stringify(a, list);
+    try std.testing.expect(std.mem.find(u8, s, "default 45000, max 1800000") != null);
 }

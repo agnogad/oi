@@ -98,7 +98,8 @@ pub const Config = struct {
     effort: []const u8 = "high",
     /// Fast mode (premium-priced faster output) where the model has it.
     fast: bool = false,
-    max_tokens: u32 = 64000,
+    /// Output token cap per request (0 = use the model's max_output, fallback 64000).
+    max_tokens: u32 = 0,
     prompt_cache: PromptCache = .@"5m",
     /// User provider definitions (catalog.applyConfig).
     providers: ?json.Value = null,
