@@ -593,8 +593,11 @@ fn Op(comptime A: type) type {
             }
         }
 
+        /// Frees `op.state` before every exit. Never `defer` it: `settle` runs
+        /// the caller's continuation synchronously, and that may free `op`
+        /// (it lives in the caller's allocator), so a deferred deinit would
+        /// touch freed memory.
         fn finished(op: *Self, k: *Kernel, _: Kernel.Result) void {
-            defer op.state.deinit();
             k.unwatchStream(op);
             if (op.future) |*f| if (!op.stopped) f.await(k.io);
             op.future = null;
@@ -605,7 +608,10 @@ fn Op(comptime A: type) type {
             if (s.cancelled or op.stopped) {
                 res.err = "cancelled";
             } else if (!s.ok()) {
-                if (s.status == 401 and !op.reauthed and !op.call.got_output) if (op.cred.login) |kind| return op.reauth(kind);
+                if (s.status == 401 and !op.reauthed and !op.call.got_output) if (op.cred.login) |kind| {
+                    op.state.deinit();
+                    return op.reauth(kind);
+                };
                 res.err = s.errorMessage(op.a) catch "request failed";
                 res.overflow = isContextOverflow(s.status, s.err_body) or isContextOverflow(s.status, res.err);
                 retry = s.retryable() and !op.call.got_output;
@@ -623,6 +629,8 @@ fn Op(comptime A: type) type {
             } else {
                 op.state.finish();
             }
+            // idempotent: `finish` already freed it on the success path
+            op.state.deinit();
             if (retry and !op.cancel.requested() and op.attempt + 1 < max_attempts) {
                 if (retryDelayMs(k.io, op.attempt + 1, s.retry_after_ms)) |wait| {
                     op.attempt += 1;
