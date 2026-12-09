@@ -134,6 +134,9 @@ pub const WireRequest = struct {
 /// run on the stream worker: they build `res` in `a` and report deltas
 /// through `text` / `thinking`, which forward to the main thread.
 pub const Call = struct {
+    const PendingKind = enum { none, text, thinking };
+    const DeltaKind = enum { text, thinking };
+
     k: *Kernel,
     a: Allocator,
     model: catalog.Model,
@@ -144,6 +147,15 @@ pub const Call = struct {
     got_output: bool = false,
     done: bool = false,
     retryable_err: bool = false,
+    /// Per-socket-read coalescing buffer so bursts of SSE events in one TCP
+    /// packet cross the worker -> main-thread queue in a single post/emit.
+    pending: std.ArrayList(u8) = .empty,
+    pending_kind: PendingKind = .none,
+
+    pub fn deinitPending(c: *Call) void {
+        c.pending.deinit(std.heap.c_allocator);
+        c.pending_kind = .none;
+    }
 
     pub fn text(c: *Call, s: []const u8) void {
         c.got_output = true;
@@ -159,14 +171,40 @@ pub const Call = struct {
 
     pub fn toolStart(c: *Call) void {
         c.got_output = true;
+        c.flushPending();
     }
 
-    fn deliver(c: *Call, s: []const u8, comptime which: enum { text, thinking }) void {
+    pub fn flushPending(c: *Call) void {
+        if (c.pending.items.len == 0 or c.pending_kind == .none) return;
+        const kind = c.pending_kind;
+        const s = c.pending.items;
+        switch (kind) {
+            .text => c.postDelta(s, .text),
+            .thinking => c.postDelta(s, .thinking),
+            .none => {},
+        }
+        c.pending.clearRetainingCapacity();
+        c.pending_kind = .none;
+    }
+
+    fn deliver(c: *Call, s: []const u8, comptime which: DeltaKind) void {
         const f = switch (which) {
             .text => c.cb.on_text.?,
             .thinking => c.cb.on_thinking.?,
         };
         if (!c.forward) return f(c.cb.ctx, s);
+        const want: PendingKind = if (which == .text) .text else .thinking;
+        if (c.pending_kind != .none and c.pending_kind != want) c.flushPending();
+        c.pending_kind = want;
+        c.pending.appendSlice(std.heap.c_allocator, s) catch {
+            c.flushPending();
+            c.postDelta(s, which);
+            return;
+        };
+        if (c.pending.items.len >= 1024) c.flushPending();
+    }
+
+    fn postDelta(c: *Call, s: []const u8, comptime which: DeltaKind) void {
         c.k.complete(.init(c, struct {
             fn run(call: *Call, _: *Kernel, r: Kernel.Result) void {
                 const g = switch (which) {
@@ -432,10 +470,11 @@ fn adoptRefresh(k: *Kernel, a: Allocator, m: catalog.Model, kind: subscription.K
 /// Null, with `err` set (in `a`), when there is none.
 fn credentialCached(k: *Kernel, a: Allocator, m: catalog.Model, err: *[]const u8) ?Credential {
     const ka = k.arena.allocator();
-    const ref = m.ref(a) catch {
+    var ref_buf: [256]u8 = undefined;
+    const ref = std.fmt.bufPrint(&ref_buf, "{s}/{s}", .{ m.provider, m.id }) catch (m.ref(a) catch {
         err.* = "out of memory";
         return null;
-    };
+    });
     if (k.creds.get(ref)) |c| return c;
     var msg: []const u8 = "";
     const cred = credential(k, ka, m, &msg) catch |e| {
@@ -533,8 +572,14 @@ fn Op(comptime A: type) type {
             k.watchStream(.{ .cancel = op.cancel, .ctx = op, .stop = stop });
         }
 
+        fn flushState(st: *A.State) void {
+            st.call.flushPending();
+        }
+
         fn work(op: *Self) void {
-            op.stream = transport.post(op.k, op.a, op.wreq.url, op.wreq.headers.items, op.wreq.body, sse.Handler.init(&op.state, A.State.onEvent), op.cancel);
+            defer op.call.deinitPending();
+            op.stream = transport.post(op.k, op.a, op.wreq.url, op.wreq.headers.items, op.wreq.body, sse.Handler.initWithFlush(&op.state, A.State.onEvent, flushState), op.cancel);
+            op.call.flushPending();
             op.k.finishJob(.init(op, finished), .success(""));
         }
 
@@ -549,6 +594,7 @@ fn Op(comptime A: type) type {
         }
 
         fn finished(op: *Self, k: *Kernel, _: Kernel.Result) void {
+            defer op.state.deinit();
             k.unwatchStream(op);
             if (op.future) |*f| if (!op.stopped) f.await(k.io);
             op.future = null;

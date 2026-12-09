@@ -407,10 +407,10 @@ const MsgBuilder = struct {
         const eql = std.mem.eql;
         for (events) |ev| {
             if (eql(u8, ev.kind, "user") or eql(u8, ev.kind, "steer") or eql(u8, ev.kind, "context")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 try b.push("user", try userBlocks(b.a, v));
             } else if (eql(u8, ev.kind, "assistant")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 if (eql(u8, json.str(v, "stop_reason"), "refusal")) continue; // discard declined partial output
                 const content = try effectiveContent(b.a, json.get(v, "content") orelse .null);
                 if (json.items(content).len == 0) continue;
@@ -430,7 +430,7 @@ const MsgBuilder = struct {
                 }
             } else if (eql(u8, ev.kind, "agent_report")) {
                 // a background sub-agent finished: its report is evidence
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 const source = try std.fmt.allocPrint(b.a, "agent:{s}", .{json.str(v, "agent")});
                 const text = try std.fmt.allocPrint(b.a, "<agent-report id=\"{s}\" agent=\"{s}\" status=\"{s}\" description=\"{s}\">\n{s}\n{s}\n</agent-report>", .{
                     json.str(v, "agent_id"),                                json.str(v, "agent"),  json.str(v, "status"), json.str(v, "description"),
@@ -438,10 +438,10 @@ const MsgBuilder = struct {
                 });
                 try b.push("user", try textBlocks(b.a, text));
             } else if (eql(u8, ev.kind, "tools_activated")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 for (json.arr(v, "names")) |n| if (json.asStr(n)) |s| try b.additions.append(b.a, s);
             } else if (eql(u8, ev.kind, "tool_result")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 const id = json.str(v, "tool_use_id");
                 const idx = for (b.pending.items, 0..) |p, i| {
                     if (eql(u8, p, id)) break i;
@@ -561,9 +561,9 @@ pub const CompactMode = enum {
 pub fn estimateInput(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) i64 {
     if (context.anchored(a, path)) |n| return n;
     const system = systemPrompt(k, a, s) catch "";
-    const tools_json = json.stringify(a, activeTools(k, a, s, path) catch json.emptyArray(a)) catch "";
-    const msgs = buildMessages(a, path) catch return context.tokensOf(system.len + tools_json.len);
-    return context.tokensOf(system.len + tools_json.len) + context.messagesTokens(a, msgs);
+    const tools_len = json.encodedLen(activeTools(k, a, s, path) catch json.emptyArray(a));
+    const msgs = buildMessages(a, path) catch return context.tokensOf(system.len + tools_len);
+    return context.tokensOf(system.len + tools_len) + context.messagesTokens(a, msgs);
 }
 
 /// The context's size for clients (no system prompt or tools when no

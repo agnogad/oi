@@ -92,8 +92,26 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
     const st = Io.Dir.cwd().statFile(e.io, abs, .{}) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
     if (st.kind == .directory) return listDir(a, e.io, p, abs);
 
-    const data = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
-    if (media.sniff(data)) |fmt| {
+    // Sniff the first 8 KiB before loading a potentially huge binary/media/log file.
+    var f = Io.Dir.cwd().openFile(e.io, abs, .{}) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+    defer f.close(e.io);
+    var probe_buf: [8192]u8 = undefined;
+    var fr = f.readerStreaming(e.io, &.{});
+    var probe_len: usize = 0;
+    while (probe_len < probe_buf.len) {
+        const n = fr.interface.readSliceShort(probe_buf[probe_len..]) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+        if (n == 0) break;
+        probe_len += n;
+    }
+    const probe = probe_buf[0..probe_len];
+
+    if (media.sniff(probe)) |fmt| {
+        const max_len: u64 = if (fmt.kind() == .image) media.max_bytes else media.max_file_bytes;
+        if (st.size > max_len) {
+            return Output.err(a, "cannot show {s}: {s}", .{ p, media.describeError(error.TooLarge) });
+        }
+        const data = Io.Dir.cwd().readFileAlloc(e.io, abs, std.heap.c_allocator, .limited(@intCast(max_len))) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+        defer std.heap.c_allocator.free(data);
         const att = media.mediaFromBytes(a, data, util.basename(p)) catch |x| return Output.err(a, "cannot show {s}: {s}", .{ p, media.describeError(x) });
         const list = a.alloc(media.Attachment, 1) catch return .{ .content = "out of memory", .is_error = true };
         list[0] = att;
@@ -106,30 +124,105 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
             .audio => return .{ .content = std.fmt.allocPrint(a, "[{s} audio {s}, {d} bytes]", .{ fmt.mediaType(), p, data.len }) catch "", .attachments = list },
         }
     }
-    if (std.mem.findScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
-        return Output.err(a, "{s} looks like a binary file ({d} bytes); not shown", .{ p, data.len });
+    if (std.mem.findScalar(u8, probe, 0) != null) {
+        return Output.err(a, "{s} looks like a binary file ({d} bytes); not shown", .{ p, st.size });
     }
+
     const offset: usize = @intCast(@max(json.intOr(input, "offset", 1), 1));
     var limit = json.intOr(input, "limit", read_default_limit);
     if (limit <= 0) limit = read_default_limit;
+    const limit_u: usize = @intCast(limit);
 
+    // Stream the file in chunks (starting with `probe`) so even a 200 MiB log
+    // uses O(1) memory instead of loading 256 MiB into RAM.
     var out: std.ArrayList(u8) = .empty;
-    const total = std.mem.countScalar(u8, data, '\n') + @intFromBool(data.len > 0 and data[data.len - 1] != '\n');
+    var cur_line: std.ArrayList(u8) = .empty;
+    defer cur_line.deinit(std.heap.c_allocator);
     var line_no: usize = 0;
     var shown: usize = 0;
-    var lines = std.mem.splitScalar(u8, data, '\n');
-    while (lines.next()) |raw| {
-        if (lines.index == null and raw.len == 0) break; // trailing newline
-        line_no += 1;
-        if (line_no < offset) continue;
-        if (shown >= limit) break;
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        const cut = line.len > 2000;
-        const shown_line = if (cut) util.cutUtf8(line, 2000) else line;
-        // whole lines within the budget (the first one always)
-        if (shown > 0 and out.items.len + shown_line.len + 32 > read_budget) break;
-        out.print(a, "{d: >6}\t{s}{s}\n", .{ line_no, shown_line, if (cut) "… [line truncated]" else "" }) catch break;
-        shown += 1;
+    var total: usize = 0;
+    var last_byte: u8 = 0;
+    var any_byte = false;
+    var collecting = true;
+
+    const handleLine = struct {
+        fn emit(alloc: Allocator, out_buf: *std.ArrayList(u8), lno: usize, raw: []const u8, off: usize, lim: usize, sh: *usize, coll: *bool) void {
+            if (!coll.*) return;
+            if (lno < off) return;
+            if (sh.* >= lim) {
+                coll.* = false;
+                return;
+            }
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            const cut = line.len > 2000;
+            const shown_line = if (cut) util.cutUtf8(line, 2000) else line;
+            if (sh.* > 0 and out_buf.items.len + shown_line.len + 32 > read_budget) {
+                coll.* = false;
+                return;
+            }
+            out_buf.print(alloc, "{d: >6}\t{s}{s}\n", .{ lno, shown_line, if (cut) "… [line truncated]" else "" }) catch {
+                coll.* = false;
+                return;
+            };
+            sh.* += 1;
+        }
+    }.emit;
+
+    var chunk_buf: [64 * 1024]u8 = undefined;
+    var first_chunk = true;
+    while (true) {
+        const chunk: []const u8 = if (first_chunk) blk: {
+            first_chunk = false;
+            break :blk probe;
+        } else blk: {
+            const n = fr.interface.readSliceShort(&chunk_buf) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+            if (n == 0) break;
+            break :blk chunk_buf[0..n];
+        };
+        if (chunk.len == 0) break;
+        any_byte = true;
+        last_byte = chunk[chunk.len - 1];
+        if (!collecting) {
+            total += std.mem.countScalar(u8, chunk, '\n');
+            continue;
+        }
+        var pos: usize = 0;
+        while (std.mem.findScalarPos(u8, chunk, pos, '\n')) |nl| {
+            total += 1;
+            line_no += 1;
+            const piece = chunk[pos..nl];
+            if (cur_line.items.len == 0) {
+                handleLine(a, &out, line_no, piece, offset, limit_u, &shown, &collecting);
+            } else {
+                // Only keep up to 2048 bytes of a single line (lines > 2000 are truncated anyway).
+                if (cur_line.items.len < 2048) {
+                    const take = @min(piece.len, 2048 - cur_line.items.len);
+                    cur_line.appendSlice(std.heap.c_allocator, piece[0..take]) catch {};
+                }
+                handleLine(a, &out, line_no, cur_line.items, offset, limit_u, &shown, &collecting);
+                cur_line.clearRetainingCapacity();
+            }
+            pos = nl + 1;
+            if (!collecting) {
+                total += std.mem.countScalar(u8, chunk[pos..], '\n');
+                pos = chunk.len;
+                break;
+            }
+        }
+        if (collecting and pos < chunk.len) {
+            const rem = chunk[pos..];
+            if (cur_line.items.len < 2048) {
+                const take = @min(rem.len, 2048 - cur_line.items.len);
+                cur_line.appendSlice(std.heap.c_allocator, rem[0..take]) catch {};
+            }
+        }
+    }
+    if (any_byte and last_byte != '\n') {
+        total += 1;
+        if (collecting) {
+            line_no += 1;
+            handleLine(a, &out, line_no, cur_line.items, offset, limit_u, &shown, &collecting);
+        }
     }
     if (total > offset - 1 + shown) {
         out.print(a, "[showing lines {d}-{d} of {d}; continue with offset={d}]\n", .{ offset, offset + shown -| 1, total, offset + shown }) catch {};
@@ -170,13 +263,21 @@ pub fn write(a: Allocator, e: Env, input: json.Value) Output {
     const s = json.asStr(content) orelse return .{ .content = "content (string) is required", .is_error = true };
     const abs = gate.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
     Io.Dir.cwd().createDirPath(e.io, util.dirname(abs)) catch |x| return Output.err(a, "cannot create parent of {s}: {s}", .{ p, @errorName(x) });
-    const before: ?[]const u8 = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| switch (x) {
+    const max_snapshot: u64 = 16 << 20;
+    var existed = false;
+    const before: ?[]const u8 = if (Io.Dir.cwd().statFile(e.io, abs, .{})) |st| blk: {
+        existed = true;
+        if (s.len > max_snapshot or st.size > max_snapshot) break :blk null;
+        break :blk Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(max_snapshot)) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+    } else |x| switch (x) {
         error.FileNotFound => null,
         else => return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) }),
     };
     Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = s }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
-    var out = Output.ok(a, "{s} {s} ({d} bytes, {d} lines)", .{ if (before != null) "Overwrote" else "Created", p, s.len, std.mem.countScalar(u8, s, '\n') + 1 });
-    out.change = .{ .path = abs, .before = before, .after = s };
+    var out = Output.ok(a, "{s} {s} ({d} bytes, {d} lines)", .{ if (existed) "Overwrote" else "Created", p, s.len, std.mem.countScalar(u8, s, '\n') + 1 });
+    if (s.len <= max_snapshot and (!existed or before != null)) {
+        out.change = .{ .path = abs, .before = before, .after = s };
+    }
     return out;
 }
 
@@ -193,16 +294,23 @@ pub const EditError = error{ OutOfMemory, Empty, Identical, NotFound, Ambiguous 
 pub fn applyEdit(a: Allocator, text: []const u8, old: []const u8, new: []const u8, all: bool, n_out: *usize) EditError!Edited {
     if (old.len == 0) return error.Empty;
     if (std.mem.eql(u8, old, new)) return error.Identical;
-    const n = std.mem.count(u8, text, old);
+    const first = std.mem.find(u8, text, old) orelse {
+        n_out.* = 0;
+        return error.NotFound;
+    };
+    if (!all) {
+        if (std.mem.findPos(u8, text, first + old.len, old) != null) {
+            n_out.* = 1 + std.mem.count(u8, text[first + old.len ..], old);
+            return error.Ambiguous;
+        }
+        n_out.* = 1;
+        const out = try std.mem.concat(a, u8, &.{ text[0..first], new, text[first + old.len ..] });
+        return .{ .text = out, .count = 1, .line = std.mem.countScalar(u8, text[0..first], '\n') + 1 };
+    }
+    const n = 1 + std.mem.count(u8, text[first + old.len ..], old);
     n_out.* = n;
-    if (n == 0) return error.NotFound;
-    if (n > 1 and !all) return error.Ambiguous;
-    const first = std.mem.find(u8, text, old).?;
-    const out = if (all)
-        try std.mem.replaceOwned(u8, a, text, old, new)
-    else
-        try std.mem.concat(a, u8, &.{ text[0..first], new, text[first + old.len ..] });
-    return .{ .text = out, .count = if (all) n else 1, .line = std.mem.countScalar(u8, text[0..first], '\n') + 1 };
+    const out = try std.mem.replaceOwned(u8, a, text, old, new);
+    return .{ .text = out, .count = n, .line = std.mem.countScalar(u8, text[0..first], '\n') + 1 };
 }
 
 pub fn edit(a: Allocator, e: Env, input: json.Value) Output {

@@ -234,8 +234,12 @@ fn sessionStart(t: *Turn) void {
     var scratch: std.heap.ArenaAllocator = .init(k.gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const path = k.store.headPath(a, s.sid) catch &.{};
-    const resumed = path.len > @as(usize, if (t.user_event_id.len > 0) 1 else 0);
+    const resumed = if (t.user_event_id.len > 0)
+        (k.store.headHasParent(s.sid) catch false)
+    else blk: {
+        const info = (k.store.getSessionHead(a, s.sid) catch null) orelse break :blk false;
+        break :blk info.head.len > 0;
+    };
     const payload = json.object(a, .{ .event = "session_start", .session_id = s.sid, .source = if (resumed) "resume" else "startup", .cwd = s.cwd }) catch json.emptyObject();
     hooks.run(k, s, .session_start, payload, "", .init(t, sessionStarted));
 }
@@ -359,7 +363,7 @@ fn beginStep(t: *Turn) void {
             }
         }
     }
-    _ = t.step_arena.reset(.retain_capacity);
+    _ = t.step_arena.reset(.{ .retain_with_limit = 1 << 20 });
     t.res = .{};
     const a = t.step_arena.allocator();
     t.path = k.store.headPath(a, s.sid) catch return t.finish("error", "session vanished");
@@ -446,12 +450,15 @@ fn compacted(t: *Turn, k: *Kernel, _: Kernel.Result) void {
         return t.startModel();
     };
     const replaced = t.estimate;
-    t.path = k.store.headPath(a, s.sid) catch t.path;
     if (t.compact_only != null) {
         k.noticeFor(s, "compacted (about {d} input tokens summarized)", .{replaced});
         return t.finish("compacted", "");
     }
-    t.estimate = agent.estimateInput(k, a, s, t.path);
+    // Reclaim compaction request/response/summary buffers before building the next model step.
+    _ = t.step_arena.reset(.{ .retain_with_limit = 1 << 20 });
+    const a2 = t.step_arena.allocator();
+    t.path = k.store.headPath(a2, s.sid) catch return t.finish("error", "session vanished");
+    t.estimate = agent.estimateInput(k, a2, s, t.path);
     t.res = .{};
     t.startModel();
 }
@@ -777,12 +784,11 @@ fn waitsOn(t: *Turn, i: usize) bool {
 
 /// How many times in a row the call `name(input)` has now failed this
 /// turn (0 when it succeeded, which clears its count).
-fn countFailure(t: *Turn, a: Allocator, name: []const u8, input: json.Value, failed: bool) u8 {
+fn countFailure(t: *Turn, _: Allocator, name: []const u8, input: json.Value, failed: bool) u8 {
     var h = std.hash.Wyhash.init(0);
     h.update(name);
     h.update("\x00");
-    h.update(json.stringify(a, input) catch "");
-    const key = h.final();
+    const key = json.hashValue(input, h.final());
     if (!failed) {
         _ = t.failures.remove(key);
         return 0;

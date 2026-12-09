@@ -716,16 +716,8 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
     var fork_result: ?[]const u8 = null;
     if (sp.context == .fork) {
         // the parent's assistant turn holding this call: the fork starts there
-        const path = k.store.headPath(a, parent.sid) catch return error.Store;
-        var i = path.len;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, path[i].kind, "assistant")) {
-                head = path[i].id;
-                break;
-            }
-        }
-        if (head.len == 0) return error.Store;
+        const ev = (k.store.latestEventOnHeadPath(a, parent.sid, "assistant") catch return error.Store) orelse return error.Store;
+        head = ev.id;
         fork_result = try std.fmt.allocPrint(a, "You are now a forked sub-agent ({s}) handling this call. Everything above is shared history; the parent continues without you and sees only your final message, which becomes this call's result. Step budget: {d} steps. Your task:\n\n{s}{s}{s}", .{
             prof.name,                                                                prof.max_steps,
             sp.task,
