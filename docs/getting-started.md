@@ -12,6 +12,12 @@ On Windows:
 irm https://oi.egoist.dev/install.ps1 | iex
 ```
 
+On Nix / NixOS:
+
+```sh
+nix profile install github:egoist/oi
+```
+
 This installs a checksum-verified binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\oi`). Set `OI_VERSION` to pin a release or `OI_INSTALL_DIR` to install elsewhere.
 
 oi updates itself once a day in the background. Run `oi update` to update now, or set `"auto_update": false` to turn it off.

@@ -14,6 +14,12 @@ On Windows:
 irm https://oi.egoist.dev/install.ps1 | iex
 ```
 
+On Nix / NixOS:
+
+```sh
+nix profile install github:egoist/oi
+```
+
 The binary is checksum-verified and updates itself daily (`oi update` to update now).
 
 ## Quick start
